@@ -155,7 +155,10 @@ import {
   setProjectCustomIcon,
 } from "../utils/project-custom-icon.js";
 import { VoiceSession } from "./session/voice/voice-session.js";
-import { CheckoutSession } from "./session/checkout/checkout-session.js";
+import {
+  CheckoutSession,
+  type CheckoutSessionOptions,
+} from "./session/checkout/checkout-session.js";
 import {
   createWorkspaceGitObserverService,
   type WorkspaceGitObserverService,
@@ -170,6 +173,7 @@ import { WorkspaceFilesSession } from "./session/files/workspace-files-session.j
 import { AgentConfigSession } from "./session/agent-config/agent-config-session.js";
 import { ProjectConfigSession } from "./session/project-config/project-config-session.js";
 import { DaemonSession, type DaemonRuntimeConfig } from "./session/daemon/daemon-session.js";
+import { ManualBaselineStore } from "./turn-diff/baseline-store.js";
 import type { DaemonWebSocketRuntimeDiagnosticSnapshot } from "./session/daemon/diagnostics.js";
 import type { HubRelationshipManagement } from "./hub/relationship-controller.js";
 import { HubExecutionController } from "./hub/execution-controller.js";
@@ -249,6 +253,13 @@ function resolveWorkspaceSetupRuntime(
   runtime: WorkspaceSetupRuntime | undefined,
 ): WorkspaceSetupRuntime {
   return runtime ?? new WorkspaceSetupRuntime();
+}
+
+function resolveManualBaselineStore(
+  paseoHome: string,
+  store: ManualBaselineStore | undefined,
+): ManualBaselineStore {
+  return store ?? new ManualBaselineStore(paseoHome);
 }
 import { WorktreeRequestError, toWorktreeWireError } from "./worktree-errors.js";
 import { parseGitRemoteLocation } from "@getpaseo/protocol/git-remote";
@@ -458,6 +469,8 @@ export interface SessionOptions {
   filesystem?: SessionFileSystem;
   scheduleService: ScheduleService;
   checkoutDiffManager: CheckoutDiffManager;
+  baselineStore?: ManualBaselineStore;
+  resolveBaselineIdentity?: CheckoutSessionOptions["resolveBaselineIdentity"];
   github?: ForgeService;
   createAgentMcpTransport?: AgentMcpTransportFactory;
   // Injected so tests can substitute the git branch rename without module mocks;
@@ -764,6 +777,8 @@ export class Session {
       filesystem,
       scheduleService,
       checkoutDiffManager,
+      baselineStore,
+      resolveBaselineIdentity,
       github,
       renameCurrentBranch,
       workspaceGitService,
@@ -872,6 +887,9 @@ export class Session {
       workspaceGitService: this.workspaceGitService,
       github: this.github,
       checkoutDiffManager,
+      baselineStore: resolveManualBaselineStore(this.paseoHome, baselineStore),
+      resolveBaselineIdentity,
+      serverId,
       gitMetadataGenerator: createGitMetadataGenerator({
         workspaceGitService: this.workspaceGitService,
         generation: createAgentStructuredTextGeneration({
@@ -2326,6 +2344,8 @@ export class Session {
         return this.checkoutSession.handleCommitsListRequest(msg);
       case "checkout.commits.file_diff.request":
         return this.checkoutSession.handleCommitFileDiffRequest(msg);
+      case "checkout.checkpoint.create.request":
+        return this.checkoutSession.handleCheckpointCreateRequest(msg);
       case "validate_branch_request":
         return this.checkoutSession.handleValidateBranchRequest(msg);
       case "branch_suggestions_request":

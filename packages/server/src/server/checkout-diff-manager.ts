@@ -1,6 +1,6 @@
 import type pino from "pino";
 import type { CheckoutDiffCompare } from "../utils/checkout-git.js";
-import type { SubscribeCheckoutDiffRequest, SessionOutboundMessage } from "./messages.js";
+import type { SessionOutboundMessage } from "./messages.js";
 import type { WorkspaceGitRuntimeSnapshot, WorkspaceGitService } from "./workspace-git-service.js";
 import { expandTilde } from "../utils/path.js";
 import { toCheckoutError } from "./checkout-git-utils.js";
@@ -16,8 +16,7 @@ type CheckoutDiffWorkspace = Pick<
   | "requestWorkingTreeWatch"
 >;
 
-export type CheckoutDiffCompareInput = SubscribeCheckoutDiffRequest["compare"] &
-  Pick<CheckoutDiffCompare, "capture">;
+export type CheckoutDiffCompareInput = CheckoutDiffCompare;
 
 export type CheckoutDiffSnapshotPayload = Omit<
   Extract<SessionOutboundMessage, { type: "checkout_diff_update" }>["payload"],

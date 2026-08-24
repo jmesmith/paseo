@@ -401,6 +401,10 @@ function createSessionForTest(options: SessionForTestOptions = {}): Session {
     workspaceLabelService: options.workspaceLabelService,
     scheduleService: asScheduleService(),
     checkoutDiffManager: asCheckoutDiffManager(checkoutDiffManager),
+    resolveBaselineIdentity: async (cwd) => ({
+      gitCommonDir: `${cwd}/.git`,
+      worktreeRoot: cwd,
+    }),
     github: asGitHubService(github),
     workspaceGitService: asWorkspaceGitService(workspaceGitService),
     daemonConfigStore: asDaemonConfigStore({
@@ -3760,6 +3764,31 @@ describe("session checkout refresh handling", () => {
 });
 
 describe("session checkout status handling", () => {
+  test("dispatches checkpoint creation failures as checkout error envelopes", async () => {
+    const messages: unknown[] = [];
+    const session = createSessionForTest({ messages });
+
+    await session.handleMessage({
+      type: "checkout.checkpoint.create.request",
+      cwd: "/tmp/service-worktree",
+      requestId: "request-checkpoint",
+    });
+
+    expect(messages).toContainEqual({
+      type: "checkout.checkpoint.create.response",
+      payload: {
+        cwd: "/tmp/service-worktree",
+        treeOid: null,
+        capturedAt: null,
+        error: {
+          code: "UNKNOWN",
+          message: "Checkpoint capture is unavailable without a server identity",
+        },
+        requestId: "request-checkpoint",
+      },
+    });
+  });
+
   test("returns checkout status from the workspace git service snapshot", async () => {
     const messages: unknown[] = [];
     const workspaceGitService = {

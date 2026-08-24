@@ -39,7 +39,7 @@ export interface CaptureWorktreeInput {
   timeoutMs?: number;
 }
 
-interface WorktreeIdentity {
+export interface WorktreeIdentity {
   worktreeRoot: string;
   gitCommonDir: string;
 }
@@ -93,7 +93,7 @@ async function runCaptureGit(input: CaptureGitInput): Promise<string> {
   return command.stdout.trim();
 }
 
-async function resolveWorktreeIdentity(
+async function resolveWorktreeIdentityBeforeDeadline(
   input: Pick<CaptureGitInput, "cwd" | "timing" | "signal">,
 ): Promise<WorktreeIdentity> {
   const worktreeOutput = await runCaptureGit({
@@ -115,6 +115,22 @@ async function resolveWorktreeIdentity(
   return { worktreeRoot, gitCommonDir };
 }
 
+export async function resolveWorktreeIdentity(cwd: string): Promise<WorktreeIdentity> {
+  const [worktree, commonDir] = await Promise.all([
+    runGitCommand(["rev-parse", "--show-toplevel"], { cwd }),
+    runGitCommand(["rev-parse", "--git-common-dir"], { cwd }),
+  ]);
+  const gitCommonDir = resolveGitRevParsePath(cwd, commonDir.stdout.trim());
+  if (!worktree.stdout.trim() || !gitCommonDir) {
+    throw new Error(`Unable to resolve Git worktree identity for ${cwd}`);
+  }
+  const [worktreeRoot, canonicalGitCommonDir] = await Promise.all([
+    realpath(resolve(worktree.stdout.trim())),
+    realpath(gitCommonDir),
+  ]);
+  return { worktreeRoot, gitCommonDir: canonicalGitCommonDir };
+}
+
 async function serializeCapture<T>(worktreeRoot: string, operation: () => Promise<T>): Promise<T> {
   const previous = captureTails.get(worktreeRoot) ?? Promise.resolve();
   let release!: () => void;
@@ -134,7 +150,7 @@ async function serializeCapture<T>(worktreeRoot: string, operation: () => Promis
   }
 }
 
-function captureIndexPath(input: {
+export function getCaptureIndexPath(input: {
   paseoHome: string;
   worktreeRoot: string;
   gitCommonDir: string;
@@ -165,12 +181,27 @@ export function withCaptureIndex<T>(
   });
 }
 
+export async function releaseWorktreeCapture(
+  capture: Pick<WorktreeCapture, "refName" | "worktreeRoot">,
+): Promise<void> {
+  if (!capture.refName.startsWith("refs/paseo/")) {
+    throw new Error(`Refusing to release non-Paseo ref ${capture.refName}`);
+  }
+  await runGitCommand(["update-ref", "-d", capture.refName], {
+    cwd: capture.worktreeRoot,
+  });
+}
+
 async function captureBeforeDeadline(input: CaptureBeforeDeadlineInput): Promise<WorktreeCapture> {
   const { capture, timing, signal } = input;
   getRemainingTimeout(timing.deadline, timing.timeoutMs);
-  const identity = await resolveWorktreeIdentity({ cwd: capture.cwd, timing, signal });
+  const identity = await resolveWorktreeIdentityBeforeDeadline({
+    cwd: capture.cwd,
+    timing,
+    signal,
+  });
   return serializeCapture(identity.worktreeRoot, async () => {
-    const indexPath = captureIndexPath({ paseoHome: capture.paseoHome, ...identity });
+    const indexPath = getCaptureIndexPath({ paseoHome: capture.paseoHome, ...identity });
     const refName = `refs/paseo/${capture.serverId}/captures/${capture.captureId}`;
     const envOverlay = { GIT_INDEX_FILE: indexPath, LC_ALL: "C" };
 
