@@ -2563,7 +2563,7 @@ const DiffHunkSchema = z.object({
   lines: z.array(DiffLineSchema),
 });
 
-const ParsedDiffFileSchema = z.object({
+export const ParsedDiffFileSchema = z.object({
   path: z.string(),
   // COMPAT(diffOldPath): added in v0.3.0, remove gate after 2027-02-09.
   oldPath: z.string().optional(),
@@ -4977,6 +4977,8 @@ const CheckoutDiffSubscriptionPayloadSchema = z.object({
   error: CheckoutErrorSchema.nullable(),
   // COMPAT(diffTooLarge): added in v0.2.4, keep optional until the daemon floor is v0.2.4.
   diffTooLarge: z.boolean().optional(),
+  // COMPAT(turnDiffs): added in v0.5.2, remove gate after 2027-02-23.
+  turnState: z.string().optional(),
 });
 
 export const SubscribeCheckoutDiffResponseSchema = z.object({

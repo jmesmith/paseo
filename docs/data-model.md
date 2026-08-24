@@ -63,6 +63,12 @@ $PASEO_HOME/
 ├── runtime/
 │   └── managed-processes/
 │       └── {recordId}.json              # Helper processes owned by Paseo; reconciled on daemon bootstrap
+├── turn-diffs/
+│   ├── indexes/{repo-hash}/{worktree-hash}.index # Reusable alternate Git indexes
+│   ├── baselines/{repo-hash}/{worktree-hash}.json # Manual baseline slot per checkout
+│   ├── records/{agentId}/{turnRecordId}.json # Per-turn metadata
+│   ├── results/{agentId}/{turnRecordId}.json # Frozen structured terminal diff
+│   └── journal/{turnRecordId}.json       # Git-ref/JSON compound-operation journal
 └── push-tokens.json                     # Expo push notification tokens
 ```
 
@@ -483,7 +489,37 @@ than treating it as valid.
 
 ---
 
-## 6. Push Token Store
+## 6. Turn Diff Store
+
+**Paths:** `$PASEO_HOME/turn-diffs/records/{agentId}/{turnRecordId}.json` and
+`$PASEO_HOME/turn-diffs/results/{agentId}/{turnRecordId}.json`
+
+Each foreground turn gets a daemon UUID independent of the provider turn id. The record stores the
+agent id, nullable provider turn id, Git common directory and worktree root, start/completion
+timestamps, open-string outcome, nullable start tree, nullable relative frozen-result path, and the
+structured-diff size flag. Active captures keep a ref under
+`refs/paseo/{serverId}/captures/turn-{turnRecordId}`. Terminal records store the rendered
+`ParsedDiffFile[]` under `$PASEO_HOME` and release that ref, so archived or removed worktrees do not
+invalidate history.
+
+`journal/{turnRecordId}.json` records the phase, ref name, tree OID, record, and Git common
+directory before an operation crosses between atomic JSON files and Git refs. Bootstrap marks
+unfinished turns abandoned, completes terminal ref cleanup, removes partial frozen results, and
+prunes orphan turn refs only inside the current server's namespace. Manual-baseline refs and refs
+owned by another server id are outside that cleanup set.
+
+Terminal records are retained for 30 days and capped at 20 per agent. Retention and agent hard
+delete remove the record, frozen result, journal, and turn ref. Agent and workspace archive keep
+the records.
+
+Capturing a worktree hashes untracked, non-ignored files into the repository object database. Turn
+refs are released at terminal and Paseo does not run Git garbage collection, but the unreachable
+objects may remain until Git prunes them. Frozen result files contain rendered diff content; they
+do not contain a second worktree snapshot.
+
+---
+
+## 7. Push Token Store
 
 **Path:** `$PASEO_HOME/push-tokens.json`
 
@@ -497,7 +533,7 @@ Simple set of Expo push notification tokens. Loaded with permissive parsing (fil
 
 ---
 
-## 7. Daemon meta files
+## 8. Daemon meta files
 
 These small files are not validated as full Zod schemas but are persisted under `$PASEO_HOME` for daemon identity and runtime coordination.
 

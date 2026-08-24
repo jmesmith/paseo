@@ -37,6 +37,13 @@ export interface CaptureWorktreeInput {
   serverId: string;
   captureId: string;
   timeoutMs?: number;
+  onPhase?: (phase: WorktreeCapturePhase) => Promise<void>;
+}
+
+export interface WorktreeCapturePhase extends WorktreeIdentity {
+  phase: "identity_resolved" | "tree_written";
+  refName: string;
+  treeOid: string | null;
 }
 
 export interface WorktreeIdentity {
@@ -182,14 +189,15 @@ export function withCaptureIndex<T>(
 }
 
 export async function releaseWorktreeCapture(
-  capture: Pick<WorktreeCapture, "refName" | "worktreeRoot">,
+  capture: Pick<WorktreeCapture, "refName" | "worktreeRoot"> & { gitCommonDir?: string },
 ): Promise<void> {
   if (!capture.refName.startsWith("refs/paseo/")) {
     throw new Error(`Refusing to release non-Paseo ref ${capture.refName}`);
   }
-  await runGitCommand(["update-ref", "-d", capture.refName], {
-    cwd: capture.worktreeRoot,
-  });
+  const args = capture.gitCommonDir
+    ? ["--git-dir", capture.gitCommonDir, "update-ref", "-d", capture.refName]
+    : ["update-ref", "-d", capture.refName];
+  await runGitCommand(args, { cwd: capture.gitCommonDir ?? capture.worktreeRoot });
 }
 
 async function captureBeforeDeadline(input: CaptureBeforeDeadlineInput): Promise<WorktreeCapture> {
@@ -200,9 +208,16 @@ async function captureBeforeDeadline(input: CaptureBeforeDeadlineInput): Promise
     timing,
     signal,
   });
+  const refName = `refs/paseo/${capture.serverId}/captures/${capture.captureId}`;
+  await capture.onPhase?.({
+    phase: "identity_resolved",
+    refName,
+    treeOid: null,
+    ...identity,
+  });
+  getRemainingTimeout(timing.deadline, timing.timeoutMs);
   return serializeCapture(identity.worktreeRoot, async () => {
     const indexPath = getCaptureIndexPath({ paseoHome: capture.paseoHome, ...identity });
-    const refName = `refs/paseo/${capture.serverId}/captures/${capture.captureId}`;
     const envOverlay = { GIT_INDEX_FILE: indexPath, LC_ALL: "C" };
 
     getRemainingTimeout(timing.deadline, timing.timeoutMs);
@@ -243,6 +258,13 @@ async function captureBeforeDeadline(input: CaptureBeforeDeadlineInput): Promise
       signal,
       envOverlay,
     });
+    await capture.onPhase?.({
+      phase: "tree_written",
+      refName,
+      treeOid,
+      ...identity,
+    });
+    getRemainingTimeout(timing.deadline, timing.timeoutMs);
     await runCaptureGit({
       cwd: identity.worktreeRoot,
       args: ["update-ref", refName, treeOid],

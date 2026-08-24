@@ -10,6 +10,7 @@ import {
   CheckoutStatusResponseSchema,
   ServerInfoStatusPayloadSchema,
   SubscribeCheckoutDiffRequestSchema,
+  SubscribeCheckoutDiffResponseSchema,
   WSHelloMessageSchema,
 } from "./messages.js";
 
@@ -321,6 +322,34 @@ describe("wire schema compatibility", () => {
       requestId: "req-4",
     });
     expect(turnPinned.compare.turnId).toBe("turn-9");
+  });
+
+  test("checkout diff subscriptions accept an optional open turn state", () => {
+    const active = SubscribeCheckoutDiffResponseSchema.parse({
+      type: "subscribe_checkout_diff_response",
+      payload: {
+        subscriptionId: "sub-turn",
+        cwd: "/repo",
+        files: [],
+        error: null,
+        turnState: "active",
+        requestId: "req-turn",
+      },
+    });
+    expect(active.payload.turnState).toBe("active");
+
+    const future = SubscribeCheckoutDiffResponseSchema.parse({
+      type: "subscribe_checkout_diff_response",
+      payload: {
+        subscriptionId: "sub-turn-future",
+        cwd: "/repo",
+        files: [],
+        error: null,
+        turnState: "some-future-state",
+        requestId: "req-turn-future",
+      },
+    });
+    expect(future.payload.turnState).toBe("some-future-state");
   });
 
   test("checkpoint create request/response round-trip the envelope shape", () => {

@@ -1700,6 +1700,8 @@ export class VoiceAssistantWebSocketServer {
         checkoutRefresh: true,
         // COMPAT(checkoutCheckpoints): added in v0.5.2, remove gate after 2027-02-23.
         checkoutCheckpoints: true,
+        // COMPAT(turnDiffs): added in v0.5.2, remove gate after 2027-02-23.
+        turnDiffs: true,
         // COMPAT(workspaceMultiplicity): added in v0.1.97, drop the gate when floor >= v0.1.97
         workspaceMultiplicity: true,
         // COMPAT(projectRemove): added in v0.1.97, drop the gate when floor >= v0.1.97.

@@ -66,6 +66,7 @@ import {
 import { runGitCommand } from "../../../utils/run-git-command.js";
 import { expandTilde } from "../../../utils/path.js";
 import type { GitMetadataGenerator } from "./git-metadata-generator.js";
+import type { TurnDiffService } from "../../turn-diff/turn-diff-service.js";
 
 /**
  * The collaborators a checkout command reaches that are NOT part of the checkout
@@ -134,11 +135,16 @@ export interface CheckoutSessionOptions {
   checkoutDiffManager: CheckoutDiffSubscriber;
   gitMetadataGenerator: GitMetadataGenerator;
   baselineStore: ManualBaselineStore;
+  turnDiffs: Pick<TurnDiffService, "resolveTurn" | "subscribeTransitions">;
   resolveBaselineIdentity?: typeof resolveWorktreeIdentity;
   serverId: string | undefined;
   paseoHome: string;
   worktreesRoot: string | undefined;
   logger: pino.Logger;
+}
+
+interface TurnDiffSubscriptionSnapshot extends CheckoutDiffSnapshotPayload {
+  turnState?: string;
 }
 
 /**
@@ -164,6 +170,7 @@ export class CheckoutSession {
   private readonly checkoutDiffManager: CheckoutDiffSubscriber;
   private readonly gitMetadataGenerator: GitMetadataGenerator;
   private readonly baselineStore: ManualBaselineStore;
+  private readonly turnDiffs: Pick<TurnDiffService, "resolveTurn" | "subscribeTransitions">;
   private readonly resolveBaselineIdentity: typeof resolveWorktreeIdentity;
   private readonly serverId: string | undefined;
   private readonly paseoHome: string;
@@ -180,6 +187,7 @@ export class CheckoutSession {
     this.checkoutDiffManager = options.checkoutDiffManager;
     this.gitMetadataGenerator = options.gitMetadataGenerator;
     this.baselineStore = options.baselineStore;
+    this.turnDiffs = options.turnDiffs;
     this.resolveBaselineIdentity = options.resolveBaselineIdentity ?? resolveWorktreeIdentity;
     this.serverId = options.serverId;
     this.paseoHome = options.paseoHome;
@@ -518,6 +526,11 @@ export class CheckoutSession {
     this.diffSubscriptions.get(msg.subscriptionId)?.();
     this.diffSubscriptions.delete(msg.subscriptionId);
 
+    if (msg.compare.mode === "turn") {
+      await this.handleSubscribeTurnDiffRequest(msg, cwd);
+      return;
+    }
+
     let compare: CheckoutDiffCompareInput;
     try {
       compare = await this.resolveDiffCompare(cwd, msg.compare);
@@ -570,13 +583,138 @@ export class CheckoutSession {
     }
   }
 
+  private async handleSubscribeTurnDiffRequest(
+    msg: SubscribeCheckoutDiffRequest,
+    cwd: string,
+  ): Promise<void> {
+    const agentId = msg.compare.agentId;
+    if (!agentId) {
+      this.emitTurnDiffError(msg, cwd, "Turn diff mode requires an agentId");
+      return;
+    }
+    let isClosed = false;
+    let liveAbort: AbortController | null = null;
+    let generation = 0;
+    let refreshTail = Promise.resolve();
+    let isInitial = true;
+    const refresh = async () => {
+      const refreshGeneration = ++generation;
+      liveAbort?.abort();
+      liveAbort = null;
+      let snapshot: TurnDiffSubscriptionSnapshot;
+      try {
+        const resolved = await this.turnDiffs.resolveTurn(agentId, msg.compare.turnId);
+        if (!resolved) {
+          snapshot = {
+            cwd,
+            files: [],
+            error: toCheckoutError(new Error(`No turn diffs found for agent ${agentId}`)),
+          };
+        } else if (resolved.kind === "unavailable") {
+          snapshot = {
+            cwd,
+            files: [],
+            error: toCheckoutError(new Error(resolved.error)),
+            turnState: resolved.record.outcome,
+          };
+        } else if (resolved.kind === "frozen") {
+          snapshot = {
+            cwd,
+            files: resolved.files,
+            error: null,
+            ...(resolved.diffTooLarge ? { diffTooLarge: true } : {}),
+            turnState: resolved.record.outcome,
+          };
+        } else {
+          const abort = new AbortController();
+          liveAbort = abort;
+          const subscription = await this.checkoutDiffManager.subscribe(
+            {
+              cwd,
+              compare: {
+                mode: "uncommitted",
+                ignoreWhitespace: msg.compare.ignoreWhitespace === true,
+                capture: resolved.capture,
+              },
+              signal: abort.signal,
+            },
+            (update) => {
+              if (isClosed || generation !== refreshGeneration) return;
+              this.emitTurnDiffSnapshot(msg, { ...update, turnState: "active" }, false);
+            },
+          );
+          snapshot = { ...subscription.initial, turnState: "active" };
+        }
+      } catch (error) {
+        snapshot = { cwd, files: [], error: toCheckoutError(error) };
+      }
+      if (isClosed || generation !== refreshGeneration) return;
+      this.emitTurnDiffSnapshot(msg, snapshot, isInitial);
+      isInitial = false;
+    };
+    const scheduleRefresh = () => {
+      refreshTail = refreshTail.then(refresh, refresh);
+      return refreshTail;
+    };
+    const unsubscribeTransitions = this.turnDiffs.subscribeTransitions((transition) => {
+      if (transition.agentId === agentId) void scheduleRefresh();
+    });
+    const unsubscribe = () => {
+      isClosed = true;
+      generation += 1;
+      liveAbort?.abort();
+      liveAbort = null;
+      unsubscribeTransitions();
+    };
+    this.diffSubscriptions.set(msg.subscriptionId, unsubscribe);
+    await scheduleRefresh();
+  }
+
+  private emitTurnDiffSnapshot(
+    msg: SubscribeCheckoutDiffRequest,
+    snapshot: TurnDiffSubscriptionSnapshot,
+    isInitial: boolean,
+  ): void {
+    if (isInitial) {
+      this.host.emit({
+        type: "subscribe_checkout_diff_response",
+        payload: {
+          subscriptionId: msg.subscriptionId,
+          ...snapshot,
+          requestId: msg.requestId,
+        },
+      });
+      return;
+    }
+    this.host.emit({
+      type: "checkout_diff_update",
+      payload: { subscriptionId: msg.subscriptionId, ...snapshot },
+    });
+  }
+
+  private emitTurnDiffError(
+    msg: SubscribeCheckoutDiffRequest,
+    cwd: string,
+    message: string,
+    turnState?: string,
+  ): void {
+    this.host.emit({
+      type: "subscribe_checkout_diff_response",
+      payload: {
+        subscriptionId: msg.subscriptionId,
+        cwd,
+        files: [],
+        error: toCheckoutError(new Error(message)),
+        ...(turnState ? { turnState } : {}),
+        requestId: msg.requestId,
+      },
+    });
+  }
+
   private async resolveDiffCompare(
     cwd: string,
     compare: SubscribeCheckoutDiffRequest["compare"],
   ): Promise<CheckoutDiffCompareInput> {
-    if (compare.mode === "turn") {
-      throw new Error("Turn diffs are not supported by this daemon");
-    }
     if (compare.mode === "uncommitted") {
       return {
         mode: "uncommitted",

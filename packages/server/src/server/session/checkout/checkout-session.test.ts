@@ -171,6 +171,10 @@ function makeCheckoutSession(options?: {
       options?.diff ?? createFakeDiffSubscriber({ cwd: "", files: [], error: null }).subscriber,
     gitMetadataGenerator,
     baselineStore: new ManualBaselineStore("/tmp/paseo-home"),
+    turnDiffs: {
+      resolveTurn: async () => null,
+      subscribeTransitions: () => () => undefined,
+    },
     resolveBaselineIdentity: async (cwd) => ({
       gitCommonDir: join(cwd, ".git"),
       worktreeRoot: cwd,

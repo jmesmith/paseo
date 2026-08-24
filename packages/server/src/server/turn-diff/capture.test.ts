@@ -157,6 +157,39 @@ describe("turn diff capture", () => {
     expect(git(repo, ["show", `${result.treeOid}:only-in-capture.txt`])).toBe("kept");
   });
 
+  test("reports capture phases before pinning the ref", async () => {
+    const phases: Array<{
+      phase: string;
+      treeOid: string | null;
+      refExists: boolean;
+    }> = [];
+
+    const result = await captureWorktree({
+      cwd: repo,
+      paseoHome,
+      serverId: "srv_test",
+      captureId: "journaled",
+      onPhase: async (phase) => {
+        phases.push({
+          phase: phase.phase,
+          treeOid: phase.treeOid,
+          refExists:
+            git(repo, ["for-each-ref", "--format=%(refname)", phase.refName]) === phase.refName,
+        });
+      },
+    });
+
+    expect(result.status).toBe("captured");
+    expect(phases).toEqual([
+      { phase: "identity_resolved", treeOid: null, refExists: false },
+      {
+        phase: "tree_written",
+        treeOid: result.status === "captured" ? result.treeOid : null,
+        refExists: false,
+      },
+    ]);
+  });
+
   test("fails open when the capture deadline expires", async () => {
     expect(TURN_DIFF_CAPTURE_TIMEOUT_MS).toBe(5_000);
 

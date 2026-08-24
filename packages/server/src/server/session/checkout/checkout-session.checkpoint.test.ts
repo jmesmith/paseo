@@ -101,6 +101,10 @@ describe("CheckoutSession manual baselines", () => {
         generatePullRequestText: async () => ({ title: "", body: "" }),
       },
       baselineStore: new ManualBaselineStore(paseoHome),
+      turnDiffs: {
+        resolveTurn: async () => null,
+        subscribeTransitions: () => () => undefined,
+      },
       serverId: "srv_test",
       paseoHome,
       worktreesRoot: undefined,
@@ -213,7 +217,7 @@ describe("CheckoutSession manual baselines", () => {
     ]);
   });
 
-  test("returns a subscription error for turn mode until Stage C", async () => {
+  test("returns a subscription error when an agent has no turn records", async () => {
     await checkout.handleSubscribeDiffRequest({
       type: "subscribe_checkout_diff_request",
       subscriptionId: "turn-diff",
@@ -229,7 +233,7 @@ describe("CheckoutSession manual baselines", () => {
           subscriptionId: "turn-diff",
           cwd: repo,
           files: [],
-          error: { code: "UNKNOWN", message: "Turn diffs are not supported by this daemon" },
+          error: { code: "UNKNOWN", message: "No turn diffs found for agent agent-1" },
           requestId: "subscribe-turn",
         },
       },

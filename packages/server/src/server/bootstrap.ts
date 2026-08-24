@@ -146,6 +146,8 @@ import {
   type WorkspaceArchiveContext,
 } from "./workspace-registry.js";
 import { CheckoutDiffManager } from "./checkout-diff-manager.js";
+import { TurnDiffService } from "./turn-diff/turn-diff-service.js";
+import { TurnDiffStore } from "./turn-diff/turn-diff-store.js";
 import { ScheduleService } from "./schedule/service.js";
 import { DaemonConfigStore, type MutableDaemonConfig } from "./daemon-config-store.js";
 import { createOrchestrationSkills } from "./orchestration-skills/index.js";
@@ -908,6 +910,22 @@ export async function createPaseoDaemon(
     if (git) configureGitProcessPolicy(git);
   });
   const initialAgentManagerState = providerSnapshotManager.getAgentManagerProviderState();
+  const checkoutDiffManager = new CheckoutDiffManager({
+    logger,
+    paseoHome: config.paseoHome,
+    workspaceGitService,
+  });
+  const turnDiffStore = new TurnDiffStore({ paseoHome: config.paseoHome, serverId });
+  await turnDiffStore.initialize();
+  logger.info({ elapsed: elapsed() }, "Turn diff store initialized");
+  const turnDiffService = new TurnDiffService({
+    paseoHome: config.paseoHome,
+    serverId,
+    store: turnDiffStore,
+    checkoutDiffManager,
+    workspaceGitService,
+    logger,
+  });
   const agentManager = new AgentManager({
     clients: initialAgentManagerState.clients,
     providerDefinitions: initialAgentManagerState.providerDefinitions,
@@ -917,6 +935,7 @@ export async function createPaseoDaemon(
       workspaceGitService.onWorkspaceStateMayHaveChanged(cwd);
     },
     mcpAuthToken: agentMcpAuthToken,
+    turnDiffService,
     logger,
   });
 
@@ -961,11 +980,6 @@ export async function createPaseoDaemon(
   await workspaceReconciliation.start();
   void workspaceReconciliation.reconcileNow().catch((error) => {
     logger.warn({ err: error }, "Initial workspace reconciliation failed");
-  });
-  const checkoutDiffManager = new CheckoutDiffManager({
-    logger,
-    paseoHome: config.paseoHome,
-    workspaceGitService,
   });
   const archiveWorkspaceRecordExternal = async (
     workspaceId: string,

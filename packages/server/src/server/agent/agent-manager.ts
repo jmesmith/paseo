@@ -16,6 +16,8 @@ import type { Logger } from "pino";
 import type { ProviderOptions, ToolPolicy } from "@getpaseo/protocol/agent-types";
 import { z } from "zod";
 import type { TerminalManager } from "../../terminal/terminal-manager.js";
+import type { ResolvedTurnDiff, TurnDiffService } from "../turn-diff/turn-diff-service.js";
+import type { TurnDiffRecord } from "../turn-diff/turn-diff-store.js";
 
 import {
   getAgentStreamEventTurnId,
@@ -288,6 +290,7 @@ export interface AgentManagerOptions {
     agentId: string;
     expectedTurnId: string;
   }) => Promise<void>;
+  turnDiffService?: TurnDiffService;
   logger: Logger;
 }
 
@@ -533,12 +536,28 @@ function isAgentBusy(status: AgentLifecycleStatus): boolean {
   return BUSY_STATUSES.has(status);
 }
 
-function isTurnTerminalEvent(event: AgentStreamEvent): boolean {
+type TurnTerminalEvent = Extract<
+  AgentStreamEvent,
+  { type: "turn_completed" | "turn_failed" | "turn_canceled" }
+>;
+
+function isTurnTerminalEvent(event: AgentStreamEvent): event is TurnTerminalEvent {
   return (
     event.type === "turn_completed" ||
     event.type === "turn_failed" ||
     event.type === "turn_canceled"
   );
+}
+
+function turnDiffTerminalOutcome(event: TurnTerminalEvent): "completed" | "failed" | "canceled" {
+  switch (event.type) {
+    case "turn_completed":
+      return "completed";
+    case "turn_failed":
+      return "failed";
+    case "turn_canceled":
+      return "canceled";
+  }
 }
 
 function abortMessage(reason: unknown, fallbackMessage: string): string {
@@ -699,6 +718,7 @@ export class AgentManager {
   private logger: Logger;
   private readonly rescueTimeouts: Required<AgentManagerRescueTimeouts>;
   private readonly beforeSteerUnavailableFallback?: AgentManagerOptions["beforeSteerUnavailableFallback"];
+  private readonly turnDiffService?: TurnDiffService;
   private acceptingAgentRegistrations = true;
 
   constructor(options: AgentManagerOptions) {
@@ -719,6 +739,7 @@ export class AgentManager {
         options.rescueTimeouts?.interruptSessionMs ?? INTERRUPT_SESSION_TIMEOUT_MS,
     };
     this.beforeSteerUnavailableFallback = options.beforeSteerUnavailableFallback;
+    this.turnDiffService = options.turnDiffService;
     this.agentStreamCoalescer = new AgentStreamCoalescer({
       windowMs: options.agentStreamCoalesceWindowMs ?? AGENT_STREAM_COALESCE_DEFAULT_WINDOW_MS,
       timers: { setTimeout, clearTimeout },
@@ -2151,16 +2172,32 @@ export class AgentManager {
     options?: AgentRunOptions;
   }): Promise<string> {
     const { agent, agentId, pendingRun, prompt, options } = params;
+    // Without a turn-diff service this must not await at all: the steer and
+    // replacement ordering depends on startTurn() being reached synchronously.
+    const turnDiff = this.turnDiffService;
+    const preparedTurnDiff = turnDiff ? await turnDiff.prepareTurn(agentId, agent.cwd) : null;
+    if (turnDiff && pendingRun.settled) {
+      await turnDiff.abandonTurn(agentId);
+      throw new Error(`Agent ${agentId} run was canceled before its turn started`);
+    }
     try {
       const result = await agent.session.startTurn(prompt, options);
       if (pendingRun.settled) {
         throw new Error(`Agent ${agentId} run was canceled before its turn started`);
       }
+      if (turnDiff) {
+        await turnDiff.bindTurn(preparedTurnDiff, result.turnId);
+        if (pendingRun.settled) {
+          throw new Error(`Agent ${agentId} run was canceled before its turn started`);
+        }
+      }
       return result.turnId;
     } catch (error) {
       if (pendingRun.settled) {
+        if (turnDiff) await turnDiff.abandonTurn(agentId);
         throw error;
       }
+      if (turnDiff) await turnDiff.discardPreparedTurn(preparedTurnDiff);
       agent.pendingReplacement = false;
       const errorMsg = error instanceof Error ? error.message : "Failed to start turn";
       await this.handleStreamEvent(agent, {
@@ -2750,6 +2787,8 @@ export class AgentManager {
         "cancelAgentRun: acknowledged pending turn still active after timeout, clearing it",
       );
       this.runs.settleForegroundRun(agentId, run.token);
+      const turnDiffTask = this.turnDiffService?.abandonTurn(agentId);
+      if (turnDiffTask) this.trackBackgroundTask(turnDiffTask);
       if (!agent.pendingReplacement) {
         agent.lifecycle = "idle";
         this.touchUpdatedAt(agent);
@@ -2881,7 +2920,24 @@ export class AgentManager {
 
   async deleteAgentState(agentId: string): Promise<void> {
     this.discardRetainedAgentState(agentId);
-    await this.deleteCommittedTimeline(agentId);
+    await Promise.all([
+      this.deleteCommittedTimeline(agentId),
+      this.turnDiffService?.deleteAgent(agentId),
+    ]);
+  }
+
+  listTurnDiffs(agentId: string): Promise<TurnDiffRecord[]> {
+    return this.turnDiffService?.listTurns(agentId) ?? Promise.resolve([]);
+  }
+
+  resolveTurnDiff(agentId: string, turnRecordId?: string): Promise<ResolvedTurnDiff | null> {
+    return this.turnDiffService?.resolveTurn(agentId, turnRecordId) ?? Promise.resolve(null);
+  }
+
+  subscribeTurnDiffTransitions(
+    listener: Parameters<TurnDiffService["subscribeTransitions"]>[0],
+  ): () => void {
+    return this.turnDiffService?.subscribeTransitions(listener) ?? (() => {});
   }
 
   async deleteCommittedTimeline(agentId: string): Promise<void> {
@@ -3349,6 +3405,8 @@ export class AgentManager {
     agent: LiveManagedAgent,
     cancelReason: string,
   ): ManagedAgentClosed {
+    const turnDiffTask = this.turnDiffService?.abandonTurn(agent.id);
+    if (turnDiffTask) this.trackBackgroundTask(turnDiffTask);
     this.agentStreamCoalescer.flushAndDiscard(agent.id);
     this.agents.delete(agent.id);
     this.previousStatuses.delete(agent.id);
@@ -3813,6 +3871,13 @@ export class AgentManager {
 
     let terminalDisposition: ActiveTurnTerminalDisposition = "untracked";
     if (isTurnTerminalEvent(event)) {
+      this.snapshotTerminalTurnDiff(
+        agent,
+        event,
+        eventTurnId,
+        isForegroundEvent,
+        options?.fromHistory === true,
+      );
       terminalDisposition = this.applyActiveTurnTerminal(
         agent,
         eventTurnId,
@@ -3851,6 +3916,19 @@ export class AgentManager {
     this.traceHandleStreamEventEnd(agent, event, eventTurnId, flags);
 
     return flags.shouldNotifyWaiters;
+  }
+
+  private snapshotTerminalTurnDiff(
+    agent: ActiveManagedAgent,
+    event: TurnTerminalEvent,
+    eventTurnId: string | undefined,
+    isForegroundEvent: boolean,
+    fromHistory: boolean,
+  ): void {
+    if (fromHistory || !isForegroundEvent || !eventTurnId) return;
+    const outcome = turnDiffTerminalOutcome(event);
+    const turnDiffTask = this.turnDiffService?.finishTurn(agent.id, eventTurnId, outcome);
+    if (turnDiffTask) this.trackBackgroundTask(turnDiffTask);
   }
 
   private traceHandleStreamEventStart(

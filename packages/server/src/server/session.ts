@@ -888,6 +888,12 @@ export class Session {
       github: this.github,
       checkoutDiffManager,
       baselineStore: resolveManualBaselineStore(this.paseoHome, baselineStore),
+      turnDiffs: {
+        resolveTurn: (agentId, turnRecordId) =>
+          this.agentManager.resolveTurnDiff(agentId, turnRecordId),
+        subscribeTransitions: (listener) =>
+          this.agentManager.subscribeTurnDiffTransitions(listener),
+      },
       resolveBaselineIdentity,
       serverId,
       gitMetadataGenerator: createGitMetadataGenerator({
@@ -2198,6 +2204,8 @@ export class Session {
         return this.handleFetchAgentTimelineRequest(msg, source);
       case "agent.timeline.list_prompts.request":
         return this.handleAgentTimelineListPromptsRequest(msg, source);
+      case "agent.turns.list.request":
+        return this.handleAgentTurnsListRequest(msg, source);
       case "agent.provider_subagents.list.request":
         return this.handleProviderSubagentListRequest(msg);
       case "agent.provider_subagents.timeline.get.request":
@@ -7013,6 +7021,51 @@ export class Session {
             epoch: "",
             prompts: [],
             error: error instanceof Error ? error.message : String(error),
+          },
+        },
+        source,
+      );
+    }
+  }
+
+  private async handleAgentTurnsListRequest(
+    msg: Extract<SessionInboundMessage, { type: "agent.turns.list.request" }>,
+    source?: object,
+  ): Promise<void> {
+    try {
+      const records = await this.agentManager.listTurnDiffs(msg.agentId);
+      this.emitForSource(
+        {
+          type: "agent.turns.list.response",
+          payload: {
+            agentId: msg.agentId,
+            turns: records.map((record) => ({
+              turnRecordId: record.turnRecordId,
+              turnId: record.turnId,
+              startedAt: record.startedAt,
+              completedAt: record.completedAt,
+              outcome: record.outcome,
+              hasFrozenDiff: record.resultPath !== null,
+            })),
+            error: null,
+            requestId: msg.requestId,
+          },
+        },
+        source,
+      );
+    } catch (error) {
+      this.sessionLogger.error(
+        { err: error, agentId: msg.agentId },
+        "Failed to handle agent.turns.list.request",
+      );
+      this.emitForSource(
+        {
+          type: "agent.turns.list.response",
+          payload: {
+            agentId: msg.agentId,
+            turns: [],
+            error: error instanceof Error ? error.message : String(error),
+            requestId: msg.requestId,
           },
         },
         source,
