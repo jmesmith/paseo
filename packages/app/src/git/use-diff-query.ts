@@ -9,9 +9,11 @@ import { checkoutDiffQueryKey } from "@/git/query-keys";
 interface UseCheckoutDiffQueryOptions {
   serverId: string;
   cwd: string;
-  mode: "uncommitted" | "base";
+  mode: "uncommitted" | "base" | "checkpoint" | "turn";
   baseRef?: string;
   ignoreWhitespace?: boolean;
+  agentId?: string;
+  turnId?: string;
   enabled?: boolean;
   queryScope?: string;
 }
@@ -25,18 +27,38 @@ export type DiffLine = DiffHunk["lines"][number];
 export type HighlightToken = NonNullable<DiffLine["tokens"]>[number];
 
 function normalizeCheckoutDiffCompare(compare: {
-  mode: "uncommitted" | "base";
+  mode: "uncommitted" | "base" | "checkpoint" | "turn";
   baseRef?: string;
   ignoreWhitespace?: boolean;
-}): { mode: "uncommitted" | "base"; baseRef?: string; ignoreWhitespace?: boolean } {
-  const ignoreWhitespace = compare.ignoreWhitespace === true;
-  if (compare.mode === "uncommitted") {
-    return { mode: "uncommitted", ignoreWhitespace };
+  agentId?: string;
+  turnId?: string;
+}): {
+  mode: "uncommitted" | "base" | "checkpoint" | "turn";
+  baseRef?: string;
+  ignoreWhitespace?: boolean;
+  agentId?: string;
+  turnId?: string;
+} {
+  const ignoreWhitespace = compare.ignoreWhitespace === true ? true : undefined;
+  if (compare.mode === "uncommitted" || compare.mode === "checkpoint") {
+    return ignoreWhitespace ? { mode: compare.mode, ignoreWhitespace } : { mode: compare.mode };
+  }
+  if (compare.mode === "turn") {
+    const agentId = compare.agentId?.trim();
+    const turnId = compare.turnId?.trim();
+    return {
+      mode: "turn",
+      ...(agentId ? { agentId } : {}),
+      ...(turnId ? { turnId } : {}),
+      ...(ignoreWhitespace ? { ignoreWhitespace } : {}),
+    };
   }
   const trimmedBaseRef = compare.baseRef?.trim();
-  return trimmedBaseRef
-    ? { mode: "base", baseRef: trimmedBaseRef, ignoreWhitespace }
-    : { mode: "base", ignoreWhitespace };
+  return {
+    mode: "base",
+    ...(trimmedBaseRef ? { baseRef: trimmedBaseRef } : {}),
+    ...(ignoreWhitespace ? { ignoreWhitespace } : {}),
+  };
 }
 
 export function useCheckoutDiffQuery({
@@ -45,6 +67,8 @@ export function useCheckoutDiffQuery({
   mode,
   baseRef,
   ignoreWhitespace,
+  agentId,
+  turnId,
   enabled = true,
   queryScope,
 }: UseCheckoutDiffQueryOptions) {
@@ -52,12 +76,14 @@ export function useCheckoutDiffQuery({
   const queryEnabled = enabled && retainedPanelActive;
   const isConnected = useHostRuntimeIsConnected(serverId);
   const normalizedCompare = useMemo(
-    () => normalizeCheckoutDiffCompare({ mode, baseRef, ignoreWhitespace }),
-    [mode, baseRef, ignoreWhitespace],
+    () => normalizeCheckoutDiffCompare({ mode, baseRef, ignoreWhitespace, agentId, turnId }),
+    [mode, baseRef, ignoreWhitespace, agentId, turnId],
   );
   const compareMode = normalizedCompare.mode;
   const compareBaseRef = normalizedCompare.baseRef;
   const compareIgnoreWhitespace = normalizedCompare.ignoreWhitespace;
+  const compareAgentId = normalizedCompare.agentId;
+  const compareTurnId = normalizedCompare.turnId;
   const queryKey = useMemo(() => {
     const comparisonKey = checkoutDiffQueryKey(
       serverId,
@@ -65,10 +91,21 @@ export function useCheckoutDiffQuery({
       compareMode,
       compareBaseRef,
       compareIgnoreWhitespace,
+      compareAgentId,
+      compareTurnId,
     );
     const normalizedScope = queryScope?.trim();
     return normalizedScope ? [...comparisonKey, "scope", normalizedScope] : comparisonKey;
-  }, [serverId, cwd, compareMode, compareBaseRef, compareIgnoreWhitespace, queryScope]);
+  }, [
+    serverId,
+    cwd,
+    compareMode,
+    compareBaseRef,
+    compareIgnoreWhitespace,
+    compareAgentId,
+    compareTurnId,
+    queryScope,
+  ]);
   const subscriptionId = useMemo(() => `checkoutDiff:${JSON.stringify(queryKey)}`, [queryKey]);
   const routeEnabled = Boolean(queryEnabled && isConnected && cwd);
 
@@ -84,7 +121,9 @@ export function useCheckoutDiffQuery({
       compare: {
         mode: compareMode,
         ...(compareBaseRef ? { baseRef: compareBaseRef } : {}),
-        ignoreWhitespace: compareIgnoreWhitespace,
+        ...(compareIgnoreWhitespace ? { ignoreWhitespace: true } : {}),
+        ...(compareAgentId ? { agentId: compareAgentId } : {}),
+        ...(compareTurnId ? { turnId: compareTurnId } : {}),
       },
     }),
   });

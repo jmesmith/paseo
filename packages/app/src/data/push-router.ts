@@ -37,9 +37,11 @@ type CheckoutDiffCachePayload = Omit<CheckoutDiffResponsePayload, "subscriptionI
 type ListTerminalsPayload = ListTerminalsResponse["payload"];
 
 interface CheckoutDiffCompare {
-  mode: "uncommitted" | "base";
+  mode: "uncommitted" | "base" | "checkpoint" | "turn";
   baseRef?: string;
   ignoreWhitespace?: boolean;
+  agentId?: string;
+  turnId?: string;
 }
 
 interface CheckoutDiffRoute {

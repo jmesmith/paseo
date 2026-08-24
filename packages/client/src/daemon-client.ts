@@ -41,6 +41,7 @@ import type {
   CheckoutPullResponse,
   CheckoutPushResponse,
   CheckoutRefreshResponse,
+  CheckoutCheckpointCreateResponse,
   CheckoutPrCreateResponse,
   CheckoutPrMergeResponse,
   CheckoutPrMergeMethod,
@@ -401,6 +402,14 @@ type CheckoutMergeFromBasePayload = CheckoutMergeFromBaseResponse["payload"];
 type CheckoutPullPayload = CheckoutPullResponse["payload"];
 type CheckoutPushPayload = CheckoutPushResponse["payload"];
 type CheckoutRefreshPayload = CheckoutRefreshResponse["payload"];
+type CheckoutCheckpointCreatePayload = CheckoutCheckpointCreateResponse["payload"];
+interface CheckoutDiffCompare {
+  mode: "uncommitted" | "base" | "checkpoint" | "turn";
+  baseRef?: string;
+  ignoreWhitespace?: boolean;
+  agentId?: string;
+  turnId?: string;
+}
 type CheckoutPrCreatePayload = CheckoutPrCreateResponse["payload"];
 type CheckoutPrMergePayload = CheckoutPrMergeResponse["payload"];
 type CheckoutForgeSetAutoMergePayload = CheckoutForgeSetAutoMergeResponse["payload"];
@@ -1084,7 +1093,7 @@ export class DaemonClient {
     string,
     {
       cwd: string;
-      compare: { mode: "uncommitted" | "base"; baseRef?: string; ignoreWhitespace?: boolean };
+      compare: CheckoutDiffCompare;
     }
   >();
   private terminalDirectorySubscriptions = new Map<string, { cwd: string; workspaceId?: string }>();
@@ -3673,30 +3682,32 @@ export class DaemonClient {
     return responsePromise;
   }
 
-  private normalizeCheckoutDiffCompare(compare: {
-    mode: "uncommitted" | "base";
-    baseRef?: string;
-    ignoreWhitespace?: boolean;
-  }): { mode: "uncommitted" | "base"; baseRef?: string; ignoreWhitespace?: boolean } {
-    if (compare.mode === "uncommitted") {
-      return compare.ignoreWhitespace === true
-        ? { mode: "uncommitted", ignoreWhitespace: true }
-        : { mode: "uncommitted" };
+  private normalizeCheckoutDiffCompare(compare: CheckoutDiffCompare): CheckoutDiffCompare {
+    const ignoreWhitespace = compare.ignoreWhitespace === true ? true : undefined;
+    if (compare.mode === "uncommitted" || compare.mode === "checkpoint") {
+      return ignoreWhitespace ? { mode: compare.mode, ignoreWhitespace } : { mode: compare.mode };
+    }
+    if (compare.mode === "turn") {
+      const agentId = compare.agentId?.trim();
+      const turnId = compare.turnId?.trim();
+      return {
+        mode: "turn",
+        ...(agentId ? { agentId } : {}),
+        ...(turnId ? { turnId } : {}),
+        ...(ignoreWhitespace ? { ignoreWhitespace } : {}),
+      };
     }
     const trimmedBaseRef = compare.baseRef?.trim();
-    if (!trimmedBaseRef) {
-      return compare.ignoreWhitespace === true
-        ? { mode: "base", ignoreWhitespace: true }
-        : { mode: "base" };
-    }
-    return compare.ignoreWhitespace === true
-      ? { mode: "base", baseRef: trimmedBaseRef, ignoreWhitespace: true }
-      : { mode: "base", baseRef: trimmedBaseRef };
+    return {
+      mode: "base",
+      ...(trimmedBaseRef ? { baseRef: trimmedBaseRef } : {}),
+      ...(ignoreWhitespace ? { ignoreWhitespace } : {}),
+    };
   }
 
   async getCheckoutDiff(
     cwd: string,
-    compare: { mode: "uncommitted" | "base"; baseRef?: string; ignoreWhitespace?: boolean },
+    compare: CheckoutDiffCompare,
     requestId?: string,
   ): Promise<CheckoutDiffPayload> {
     const oneShotSubscriptionId = `oneshot-checkout-diff:${crypto.randomUUID()}`;
@@ -3723,7 +3734,7 @@ export class DaemonClient {
 
   async subscribeCheckoutDiff(
     cwd: string,
-    compare: { mode: "uncommitted" | "base"; baseRef?: string; ignoreWhitespace?: boolean },
+    compare: CheckoutDiffCompare,
     options?: { subscriptionId?: string; requestId?: string },
   ): Promise<SubscribeCheckoutDiffPayload> {
     const subscriptionId = options?.subscriptionId ?? crypto.randomUUID();
@@ -3856,6 +3867,19 @@ export class DaemonClient {
         cwd,
       },
       responseType: "checkout.refresh.response",
+    });
+  }
+
+  async createCheckoutCheckpoint(
+    cwd: string,
+    requestId?: string,
+  ): Promise<CheckoutCheckpointCreatePayload> {
+    return this.sendNamespacedCorrelatedSessionRequest<"checkout.checkpoint.create.response">({
+      requestId,
+      message: {
+        type: "checkout.checkpoint.create.request",
+        cwd,
+      },
     });
   }
 

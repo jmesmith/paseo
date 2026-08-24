@@ -80,9 +80,12 @@ import type { WorkspaceTabPlacement } from "@/stores/workspace-layout-actions";
 import type { WorkspaceTabTarget } from "@/workspace-tabs/model";
 import { buildWorkspaceTabPersistenceKey } from "@/workspace-tabs/model";
 import { isWeb } from "@/constants/platform";
+import { isGitCompareMode, type ChangesCompareMode } from "@/git/compare-mode";
 import { usePublishWorkingDiffAttachment, useWorkingDiff } from "@/git/use-working-diff";
 import type { CheckoutStatusPayload } from "@/git/use-status-query";
 import { DiffTooLargeState } from "@/git/diff-too-large-state";
+import { PullRequestPaneError } from "@/git/pull-request-panel/pane-error";
+import { useHostFeature } from "@/runtime/host-features";
 import { openDesktopTarget, useDesktopOpenTargets } from "@/workspace/desktop-open-targets";
 
 export type { GitActionId, GitAction, GitActions } from "@/git/policy";
@@ -117,7 +120,7 @@ function useDiscardChangesAction({
 }: {
   serverId: string;
   cwd: string;
-  diffMode: "uncommitted" | "base";
+  diffMode: ChangesCompareMode;
 }): ((path: string, oldPath?: string) => void) | undefined {
   const { t } = useTranslation();
   const toast = useToast();
@@ -273,25 +276,109 @@ function resolveChangesFilePress(
   return host === "explorer" ? onChangesFilePress : undefined;
 }
 
+function useSetBaselineAction({
+  serverId,
+  cwd,
+  onBaselineSet,
+}: {
+  serverId: string;
+  cwd: string;
+  onBaselineSet: () => void;
+}) {
+  const { t } = useTranslation();
+  const runSetCheckpoint = useCheckoutGitActionsStore((s) => s.setCheckpoint);
+  const isSettingCheckpoint =
+    useCheckoutGitActionsStore((s) =>
+      s.getStatus({ serverId, cwd, actionId: "set-checkpoint" }),
+    ) === "pending";
+  const [actionError, setActionError] = useState<string | null>(null);
+  const setBaseline = useCallback(() => {
+    if (isSettingCheckpoint) {
+      return;
+    }
+    setActionError(null);
+    void (async () => {
+      try {
+        await runSetCheckpoint({ serverId, cwd });
+        onBaselineSet();
+      } catch (error) {
+        setActionError(
+          error instanceof Error ? error.message : t("workspace.git.diff.failedSetBaseline"),
+        );
+      }
+    })();
+  }, [cwd, isSettingCheckpoint, onBaselineSet, runSetCheckpoint, serverId, t]);
+  return { isSettingCheckpoint, actionError, setBaseline };
+}
+
+function resolveGitDiffErrorMessage(
+  gitCompare: boolean,
+  diffPayloadError: { message: string } | null | undefined,
+): string | null {
+  if (!gitCompare) {
+    return null;
+  }
+  return diffPayloadError?.message ?? null;
+}
+
+function computeCaptureRetryError(input: {
+  actionError: string | null;
+  gitCompare: boolean;
+  diffPayloadError: { message: string } | null | undefined;
+  unavailableMessage: string;
+  onRetry: () => void;
+}): { message: string; onRetry: () => void } | null {
+  if (input.actionError) {
+    return { message: input.actionError, onRetry: input.onRetry };
+  }
+  if (!input.gitCompare && input.diffPayloadError) {
+    return {
+      message: input.diffPayloadError.message || input.unavailableMessage,
+      onRetry: input.onRetry,
+    };
+  }
+  return null;
+}
+
 interface DiffModeMenuProps {
-  diffMode: "uncommitted" | "base";
+  diffMode: ChangesCompareMode;
   committedDescription?: string;
   testIDPrefix?: string;
+  checkpointsEnabled?: boolean;
+  hasCheckpointBaseline?: boolean;
   onSelectUncommitted: () => void;
   onSelectBase: () => void;
+  onSelectCheckpoint?: () => void;
+}
+
+function diffModeTriggerLabel(
+  diffMode: ChangesCompareMode,
+  labels: { uncommitted: string; committed: string; sinceBaseline: string },
+): string {
+  if (diffMode === "checkpoint") {
+    return labels.sinceBaseline;
+  }
+  if (diffMode === "uncommitted") {
+    return labels.uncommitted;
+  }
+  return labels.committed;
 }
 
 export function DiffModeMenu({
   diffMode,
   committedDescription,
   testIDPrefix = "changes-diff",
+  checkpointsEnabled = false,
+  hasCheckpointBaseline = false,
   onSelectUncommitted,
   onSelectBase,
+  onSelectCheckpoint,
 }: DiffModeMenuProps) {
   const { t } = useTranslation();
   const triggerStyle = useMemo(() => buildDiffModeTriggerStyle(), []);
   const uncommittedLabel = t("workspace.git.diff.uncommitted");
   const committedLabel = t("workspace.git.diff.committed");
+  const sinceBaselineLabel = t("workspace.git.diff.sinceBaseline");
   return (
     <DropdownMenu>
       <DropdownMenuTrigger
@@ -301,7 +388,11 @@ export function DiffModeMenu({
         accessibilityLabel={t("workspace.git.diff.diffMode")}
       >
         <Text style={styles.diffStatusText} numberOfLines={1}>
-          {diffMode === "uncommitted" ? uncommittedLabel : committedLabel}
+          {diffModeTriggerLabel(diffMode, {
+            uncommitted: uncommittedLabel,
+            committed: committedLabel,
+            sinceBaseline: sinceBaselineLabel,
+          })}
         </Text>
         <ThemedChevronDown size={12} uniProps={foregroundMutedIconColorMapping} />
       </DropdownMenuTrigger>
@@ -322,6 +413,24 @@ export function DiffModeMenu({
         >
           {committedLabel}
         </DropdownMenuItem>
+        {checkpointsEnabled ? (
+          <>
+            <DropdownMenuSeparator />
+            <DropdownMenuItem
+              testID={`${testIDPrefix}-mode-checkpoint`}
+              selected={diffMode === "checkpoint"}
+              disabled={!hasCheckpointBaseline}
+              description={
+                hasCheckpointBaseline
+                  ? undefined
+                  : t("workspace.git.diff.sinceBaselineNoBaselineDescription")
+              }
+              onSelect={onSelectCheckpoint}
+            >
+              {sinceBaselineLabel}
+            </DropdownMenuItem>
+          </>
+        ) : null}
       </DropdownMenuContent>
     </DropdownMenu>
   );
@@ -335,7 +444,9 @@ interface ChangesToolbarProps {
   committedDescription?: string;
   cwd: string;
   desktopTreeVisible: boolean;
-  diffMode: "uncommitted" | "base";
+  diffMode: ChangesCompareMode;
+  checkpointsEnabled: boolean;
+  hasCheckpointBaseline: boolean;
   gitActions: GitActions;
   hasFiles: boolean;
   hideWhitespace: boolean;
@@ -345,6 +456,7 @@ interface ChangesToolbarProps {
   layout: "unified" | "split";
   overflowToggleStyle: PressableStyleFn;
   refreshSupported: boolean;
+  isSettingCheckpoint: boolean;
   selectedDiffStat: { additions: number; deletions: number } | null;
   serverId: string;
   workspaceId?: string | null;
@@ -354,6 +466,8 @@ interface ChangesToolbarProps {
   onExpandAll: () => void;
   onSelectBase: () => void;
   onSelectUncommitted: () => void;
+  onSelectCheckpoint: () => void;
+  onSetBaseline: () => void;
   onToggleChangesTab: () => void;
   onToggleDesktopTree: () => void;
   onToggleHideWhitespace: () => void;
@@ -388,8 +502,11 @@ function ChangesToolbar(props: ChangesToolbarProps) {
         <DiffModeMenu
           diffMode={diffMode}
           committedDescription={committedDescription}
+          checkpointsEnabled={props.checkpointsEnabled}
+          hasCheckpointBaseline={props.hasCheckpointBaseline}
           onSelectUncommitted={onSelectUncommitted}
           onSelectBase={onSelectBase}
+          onSelectCheckpoint={props.onSelectCheckpoint}
         />
         <BranchSwitcher
           currentBranchName={branchName}
@@ -435,10 +552,13 @@ type ChangesOptionsMenuProps = Pick<
   | "layout"
   | "overflowToggleStyle"
   | "refreshSupported"
+  | "checkpointsEnabled"
+  | "isSettingCheckpoint"
   | "wrapLines"
   | "onCollapseAll"
   | "onExpandAll"
   | "onRefresh"
+  | "onSetBaseline"
   | "onToggleChangesTab"
   | "onToggleHideWhitespace"
   | "onToggleLayout"
@@ -457,10 +577,13 @@ function ChangesOptionsMenu({
   layout,
   overflowToggleStyle,
   refreshSupported,
+  checkpointsEnabled,
+  isSettingCheckpoint,
   wrapLines,
   onCollapseAll,
   onExpandAll,
   onRefresh,
+  onSetBaseline,
   onToggleChangesTab,
   onToggleHideWhitespace,
   onToggleLayout,
@@ -483,6 +606,9 @@ function ChangesOptionsMenu({
   const refreshLabel = isRefreshing
     ? t("workspace.git.diff.refreshing")
     : t("workspace.git.diff.refresh");
+  const setBaselineLabel = isSettingCheckpoint
+    ? t("workspace.git.diff.settingBaseline")
+    : t("workspace.git.diff.setBaseline");
   const refreshIcon = useMemo(
     () =>
       isRefreshing ? (
@@ -562,17 +688,29 @@ function ChangesOptionsMenu({
         >
           {wrapLinesLabel}
         </DropdownMenuItem>
-        {refreshSupported ? (
+        {refreshSupported || checkpointsEnabled ? (
           <>
             <DropdownMenuSeparator />
-            <DropdownMenuItem
-              leading={refreshIcon}
-              disabled={isRefreshing}
-              testID="changes-refresh"
-              onSelect={onRefresh}
-            >
-              {refreshLabel}
-            </DropdownMenuItem>
+            {refreshSupported ? (
+              <DropdownMenuItem
+                leading={refreshIcon}
+                disabled={isRefreshing}
+                testID="changes-refresh"
+                onSelect={onRefresh}
+              >
+                {refreshLabel}
+              </DropdownMenuItem>
+            ) : null}
+            {checkpointsEnabled ? (
+              <DropdownMenuItem
+                disabled={isSettingCheckpoint}
+                closeOnSelect={false}
+                testID="changes-set-baseline"
+                onSelect={onSetBaseline}
+              >
+                {setBaselineLabel}
+              </DropdownMenuItem>
+            ) : null}
           </>
         ) : null}
       </DropdownMenuContent>
@@ -584,12 +722,13 @@ const ThemedRotateCw = withUnistyles(RotateCw);
 
 function computeEmptyMessage(
   hideWhitespace: boolean,
-  diffMode: "uncommitted" | "base",
+  diffMode: ChangesCompareMode,
   baseRefLabel: string,
   labels: {
     hiddenWhitespace: string;
     uncommitted: string;
     againstBase: (baseRefLabel: string) => string;
+    sinceBaseline: string;
   },
 ): string {
   if (hideWhitespace) {
@@ -597,6 +736,9 @@ function computeEmptyMessage(
   }
   if (diffMode === "uncommitted") {
     return labels.uncommitted;
+  }
+  if (diffMode === "checkpoint") {
+    return labels.sinceBaseline;
   }
   return labels.againstBase(baseRefLabel);
 }
@@ -611,6 +753,7 @@ interface DiffBodyContentProps {
   hasChanges: boolean;
   emptyMessage: string;
   emptyAction: ChangesEmptyAction | null;
+  retryError: { message: string; onRetry: () => void } | null;
   children: ReactElement;
   checkingRepositoryLabel: string;
   notRepositoryLabel: string;
@@ -626,6 +769,7 @@ function DiffBodyContent({
   hasChanges,
   emptyMessage,
   emptyAction,
+  retryError,
   children,
   checkingRepositoryLabel,
   notRepositoryLabel,
@@ -661,6 +805,15 @@ function DiffBodyContent({
   }
   if (diffTooLarge) {
     return <DiffTooLargeState />;
+  }
+  if (retryError) {
+    return (
+      <PullRequestPaneError
+        testID="changes-retry-error"
+        message={retryError.message}
+        onRetry={retryError.onRetry}
+      />
+    );
   }
   if (diffErrorMessage) {
     return (
@@ -712,14 +865,14 @@ interface ChangesEmptyAction {
 
 function computeChangesEmptyAction(input: {
   hideWhitespace: boolean;
-  diffMode: "uncommitted" | "base";
+  diffMode: ChangesCompareMode;
   status: CheckoutStatusPayload | null;
   seeUncommittedLabel: string;
   seeCommittedLabel: string;
   selectUncommitted: () => void;
   selectBase: () => void;
 }): ChangesEmptyAction | null {
-  if (input.hideWhitespace || !input.status?.isGit) {
+  if (input.hideWhitespace || !input.status?.isGit || !isGitCompareMode(input.diffMode)) {
     return null;
   }
   if (input.diffMode === "base" && input.status.isDirty) {
@@ -1141,6 +1294,8 @@ export function ChangesSurface({
     });
   }, [cwd, isRefreshing, runRefresh, serverId, t, toast]);
 
+  const checkpointsEnabled = useHostFeature(serverId, "checkoutCheckpoints");
+  const [queryScope, setQueryScope] = useState(0);
   const {
     status,
     isStatusLoading,
@@ -1152,6 +1307,7 @@ export function ChangesSurface({
     diffMode,
     selectUncommitted: handleSelectUncommitted,
     selectBase: handleSelectBase,
+    selectCheckpoint: handleSelectCheckpoint,
     files,
     diffPayloadError,
     diffTooLarge,
@@ -1164,15 +1320,30 @@ export function ChangesSurface({
     cwd,
     ignoreWhitespace: instanceState.hideWhitespace,
     enabled: enabled !== false,
+    queryScope: String(queryScope),
     modeScope,
   });
+  const gitCompare = isGitCompareMode(diffMode);
+  const hasCheckpointBaseline = Boolean(status?.checkpointBaseline);
   usePublishWorkingDiffAttachment({
     serverId,
     workspaceId: workspaceId ?? undefined,
     cwd,
     attachment: reviewAttachment,
-    enabled: !changesTabOpen,
+    enabled: !changesTabOpen && gitCompare,
   });
+  const {
+    isSettingCheckpoint,
+    actionError: checkpointActionError,
+    setBaseline: handleSetBaseline,
+  } = useSetBaselineAction({ serverId, cwd, onBaselineSet: handleSelectCheckpoint });
+  const handleRetryError = useCallback(() => {
+    if (checkpointActionError) {
+      handleSetBaseline();
+      return;
+    }
+    setQueryScope((current) => current + 1);
+  }, [checkpointActionError, handleSetBaseline]);
   const {
     githubFeaturesEnabled,
     forge,
@@ -1297,7 +1468,7 @@ export function ChangesSurface({
   const workingMode = useMemo(
     () => ({
       kind: "working" as const,
-      reviewActions,
+      reviewActions: gitCompare ? reviewActions : undefined,
       onFilePress: onChangesFilePress,
       focusPath: documentFocusRequest?.path,
       focusRequestId: documentFocusRequest?.revision,
@@ -1328,6 +1499,7 @@ export function ChangesSurface({
       handleRevealPath,
       fileManagerTarget,
       fsEntryDuplicateEnabled,
+      gitCompare,
       onRevertPath,
     ],
   );
@@ -1347,7 +1519,18 @@ export function ChangesSurface({
     () => updateCollapsedFilePaths([]),
     [updateCollapsedFilePaths],
   );
-  const diffErrorMessage = diffPayloadError?.message ?? null;
+  const diffErrorMessage = resolveGitDiffErrorMessage(gitCompare, diffPayloadError);
+  const retryError = useMemo(
+    () =>
+      computeCaptureRetryError({
+        actionError: checkpointActionError,
+        gitCompare,
+        diffPayloadError,
+        unavailableMessage: t("workspace.git.diff.turnDiffUnavailable"),
+        onRetry: handleRetryError,
+      }),
+    [checkpointActionError, diffPayloadError, gitCompare, handleRetryError, t],
+  );
   const prErrorMessage = computePrErrorMessage(githubFeaturesEnabled, prPayloadError);
   const baseRefLabel = useMemo(
     () => computeBaseRefLabel(baseRef, t("workspace.git.diff.base")),
@@ -1366,6 +1549,7 @@ export function ChangesSurface({
     hiddenWhitespace: t("workspace.git.diff.emptyHiddenWhitespace"),
     uncommitted: t("workspace.git.diff.emptyUncommitted"),
     againstBase: (label) => t("workspace.git.diff.emptyAgainstBase", { baseRef: label }),
+    sinceBaseline: t("workspace.git.diff.emptySinceBaseline"),
   });
   const emptyAction = computeChangesEmptyAction({
     hideWhitespace: instanceState.hideWhitespace,
@@ -1388,6 +1572,7 @@ export function ChangesSurface({
       hasChanges={hasChanges}
       emptyMessage={emptyMessage}
       emptyAction={emptyAction}
+      retryError={retryError}
       checkingRepositoryLabel={t("workspace.git.diff.checkingRepository")}
       notRepositoryLabel={t("workspace.git.diff.notRepository")}
     >
@@ -1431,6 +1616,8 @@ export function ChangesSurface({
           cwd={cwd}
           desktopTreeVisible={desktopTreeVisible}
           diffMode={diffMode}
+          checkpointsEnabled={checkpointsEnabled}
+          hasCheckpointBaseline={hasCheckpointBaseline}
           gitActions={gitActions}
           hasFiles={hasChanges}
           hideWhitespace={instanceState.hideWhitespace}
@@ -1440,6 +1627,7 @@ export function ChangesSurface({
           layout={instanceState.layout}
           overflowToggleStyle={overflowToggleStyle}
           refreshSupported={refreshSupported}
+          isSettingCheckpoint={isSettingCheckpoint}
           selectedDiffStat={selectedDiffStat}
           serverId={serverId}
           workspaceId={workspaceId}
@@ -1449,6 +1637,8 @@ export function ChangesSurface({
           onRefresh={handleRefresh}
           onSelectBase={handleSelectBase}
           onSelectUncommitted={handleSelectUncommitted}
+          onSelectCheckpoint={handleSelectCheckpoint}
+          onSetBaseline={handleSetBaseline}
           onToggleChangesTab={handleToggleChangesTab}
           onToggleDesktopTree={handleToggleDesktopTree}
           onToggleHideWhitespace={handleToggleHideWhitespace}

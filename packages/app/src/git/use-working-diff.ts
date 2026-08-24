@@ -11,8 +11,15 @@ import {
   useReviewAttachmentSnapshot,
   useSetDiffModeOverride,
 } from "@/review";
+import {
+  isGitCompareMode,
+  resolveChangesCompareMode,
+  type ChangesCompareMode,
+} from "@/git/compare-mode";
+import { useCaptureCompareSelection, useCompareModeStore } from "@/git/compare-mode-store";
 import { useCheckoutDiffQuery } from "@/git/use-diff-query";
-import { useCheckoutStatusQuery } from "@/git/use-status-query";
+import { useCheckoutStatusQuery, type CheckoutStatusPayload } from "@/git/use-status-query";
+import { useHostFeature } from "@/runtime/host-features";
 
 interface UseWorkingDiffOptions {
   serverId: string;
@@ -22,6 +29,53 @@ interface UseWorkingDiffOptions {
   enabled: boolean;
   queryScope?: string;
   modeScope: string;
+}
+
+function readCheckoutGitFacts(
+  status: CheckoutStatusPayload | undefined,
+  isStatusError: boolean,
+  statusError: unknown,
+) {
+  const gitStatus = status && status.isGit ? status : null;
+  return {
+    gitStatus,
+    isGit: Boolean(gitStatus),
+    notGit: status !== null && status !== undefined && !status.isGit && !status.error,
+    statusErrorMessage:
+      status?.error?.message ??
+      (isStatusError && statusError instanceof Error ? statusError.message : null),
+    baseRef: gitStatus?.baseRef ?? undefined,
+    hasUncommittedChanges: Boolean(gitStatus?.isDirty),
+    currentBranchName:
+      gitStatus?.currentBranch && gitStatus.currentBranch !== "HEAD"
+        ? gitStatus.currentBranch
+        : null,
+  };
+}
+
+// Capture modes have no review drafts; an inert key keeps the controller
+// mounted without adopting a git compare's draft.
+function resolveReviewDraftKey(input: {
+  gitCompare: boolean;
+  compareMode: ChangesCompareMode;
+  modeScopeKey: string;
+  serverId: string;
+  workspaceId: string | null | undefined;
+  cwd: string;
+  baseRef: string | undefined;
+  ignoreWhitespace: boolean;
+}): string {
+  if (!input.gitCompare || !isGitCompareMode(input.compareMode)) {
+    return `${input.modeScopeKey}:inactive-review`;
+  }
+  return buildReviewDraftKey({
+    serverId: input.serverId,
+    workspaceId: input.workspaceId,
+    cwd: input.cwd,
+    mode: input.compareMode,
+    baseRef: input.baseRef,
+    ignoreWhitespace: input.ignoreWhitespace,
+  });
 }
 
 export function useWorkingDiff({
@@ -39,16 +93,9 @@ export function useWorkingDiff({
     isError: isStatusError,
     error: statusError,
   } = useCheckoutStatusQuery({ serverId, cwd });
-  const gitStatus = status && status.isGit ? status : null;
-  const isGit = Boolean(gitStatus);
-  const notGit = status !== null && !status.isGit && !status.error;
-  const statusErrorMessage =
-    status?.error?.message ??
-    (isStatusError && statusError instanceof Error ? statusError.message : null);
-  const baseRef = gitStatus?.baseRef ?? undefined;
-  const hasUncommittedChanges = Boolean(gitStatus?.isDirty);
-  const currentBranchName =
-    gitStatus?.currentBranch && gitStatus.currentBranch !== "HEAD" ? gitStatus.currentBranch : null;
+  const { isGit, notGit, statusErrorMessage, baseRef, hasUncommittedChanges, currentBranchName } =
+    readCheckoutGitFacts(status ?? undefined, isStatusError, statusError);
+  const checkpointsEnabled = useHostFeature(serverId, "checkoutCheckpoints");
 
   const reviewDraftScopeKey = useMemo(
     () =>
@@ -62,13 +109,17 @@ export function useWorkingDiff({
     [baseRef, cwd, ignoreWhitespace, serverId, workspaceId],
   );
   const modeScopeKey = `${reviewDraftScopeKey}:surface=${encodeURIComponent(modeScope)}`;
-  const diffMode = useResolvedDiffMode({
+  const gitDiffMode = useResolvedDiffMode({
     scopeKey: modeScopeKey,
     hasUncommittedChanges,
   });
+  const captureSelection = useCaptureCompareSelection(modeScopeKey);
+  const setCaptureSelection = useCompareModeStore((state) => state.setCaptureSelection);
+  const compareMode = resolveChangesCompareMode(checkpointsEnabled, captureSelection, gitDiffMode);
   const setDiffModeOverride = useSetDiffModeOverride();
-  const selectDiffMode = useCallback(
+  const selectGitDiffMode = useCallback(
     (nextMode: "uncommitted" | "base") => {
+      setCaptureSelection(modeScopeKey, null);
       setDiffModeOverride({
         scopeKey: modeScopeKey,
         override: {
@@ -79,11 +130,18 @@ export function useWorkingDiff({
         },
       });
     },
-    [cwd, hasUncommittedChanges, modeScopeKey, serverId, setDiffModeOverride],
+    [cwd, hasUncommittedChanges, modeScopeKey, serverId, setCaptureSelection, setDiffModeOverride],
   );
-  const selectUncommitted = useCallback(() => selectDiffMode("uncommitted"), [selectDiffMode]);
-  const selectBase = useCallback(() => selectDiffMode("base"), [selectDiffMode]);
+  const selectUncommitted = useCallback(
+    () => selectGitDiffMode("uncommitted"),
+    [selectGitDiffMode],
+  );
+  const selectBase = useCallback(() => selectGitDiffMode("base"), [selectGitDiffMode]);
+  const selectCheckpoint = useCallback(() => {
+    setCaptureSelection(modeScopeKey, { kind: "checkpoint" });
+  }, [modeScopeKey, setCaptureSelection]);
 
+  const gitCompare = isGitCompareMode(compareMode);
   const {
     files,
     payloadError: diffPayloadError,
@@ -92,7 +150,7 @@ export function useWorkingDiff({
   } = useCheckoutDiffQuery({
     serverId,
     cwd,
-    mode: diffMode,
+    mode: compareMode,
     baseRef,
     ignoreWhitespace,
     enabled: enabled && isGit,
@@ -100,22 +158,24 @@ export function useWorkingDiff({
   });
   const reviewDraftKey = useMemo(
     () =>
-      buildReviewDraftKey({
+      resolveReviewDraftKey({
+        gitCompare,
+        compareMode,
+        modeScopeKey,
         serverId,
         workspaceId,
         cwd,
-        mode: diffMode,
         baseRef,
         ignoreWhitespace,
       }),
-    [baseRef, cwd, diffMode, ignoreWhitespace, serverId, workspaceId],
+    [baseRef, compareMode, cwd, gitCompare, ignoreWhitespace, modeScopeKey, serverId, workspaceId],
   );
   const reviewActions = useInlineReviewController({ reviewDraftKey });
   const reviewAttachment = useReviewAttachmentSnapshot({
     key: reviewDraftKey,
-    diffFiles: files,
+    diffFiles: gitCompare ? files : [],
     cwd,
-    mode: diffMode,
+    mode: gitCompare ? compareMode : "uncommitted",
     baseRef,
   });
 
@@ -127,9 +187,10 @@ export function useWorkingDiff({
     statusErrorMessage,
     baseRef,
     currentBranchName,
-    diffMode,
+    diffMode: compareMode,
     selectUncommitted,
     selectBase,
+    selectCheckpoint,
     files,
     diffPayloadError,
     diffTooLarge,

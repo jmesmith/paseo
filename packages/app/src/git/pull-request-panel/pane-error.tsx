@@ -7,13 +7,15 @@ import { Button } from "@/components/ui/button";
 export function PullRequestPaneError({
   onRetry,
   message,
+  testID = "pr-pane-error",
 }: {
   onRetry: () => void;
   message?: string;
+  testID?: string;
 }) {
   const { t } = useTranslation();
   return (
-    <View style={styles.root} testID="pr-pane-error">
+    <View style={styles.root} testID={testID}>
       <Text style={styles.message}>{message ?? t("workspace.git.diff.failedRefresh")}</Text>
       <Button variant="ghost" size="xs" leftIcon={RotateCw} onPress={onRetry}>
         {t("common.actions.retry")}

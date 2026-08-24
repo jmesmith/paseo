@@ -164,4 +164,19 @@ describe("checkout query keys", () => {
 
     queryClient.clear();
   });
+
+  it("identifies checkpoint diffs separately from uncommitted diffs", () => {
+    expect(checkoutDiffQueryKey(serverId, cwd, "checkpoint")).not.toEqual(
+      checkoutDiffQueryKey(serverId, cwd, "uncommitted"),
+    );
+    expect(checkoutDiffQueryKey(serverId, cwd, "checkpoint")).toEqual(
+      checkoutDiffQueryKey(serverId, cwd, "checkpoint", undefined, false, "", ""),
+    );
+  });
+
+  it("identifies turn diffs by agent", () => {
+    expect(checkoutDiffQueryKey(serverId, cwd, "turn", undefined, false, "agent-a")).not.toEqual(
+      checkoutDiffQueryKey(serverId, cwd, "turn", undefined, false, "agent-b"),
+    );
+  });
 });

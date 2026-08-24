@@ -80,6 +80,114 @@ async function failNextDiscardRequest(page: Page): Promise<void> {
   });
 }
 
+async function hideCheckoutCheckpoints(page: Page): Promise<void> {
+  await page.routeWebSocket(daemonWsRoutePattern(), (browserSocket) => {
+    const serverSocket = browserSocket.connectToServer();
+    browserSocket.onMessage((message) => serverSocket.send(message));
+    serverSocket.onMessage((message) => {
+      if (typeof message !== "string") {
+        browserSocket.send(message);
+        return;
+      }
+      const envelope = JSON.parse(message) as {
+        message?: {
+          type?: string;
+          payload?: { status?: string; features?: Record<string, unknown> };
+        };
+      };
+      if (
+        envelope.message?.type === "status" &&
+        envelope.message.payload?.status === "server_info"
+      ) {
+        envelope.message.payload.features = {
+          ...envelope.message.payload.features,
+          checkoutCheckpoints: false,
+        };
+      }
+      browserSocket.send(JSON.stringify(envelope));
+    });
+  });
+}
+
+function isCheckpointCreateRequest(message: string): {
+  cwd?: string;
+  requestId?: string;
+} | null {
+  const envelope = JSON.parse(message) as {
+    message?: { type?: string; cwd?: string; requestId?: string };
+  };
+  if (envelope.message?.type !== "checkout.checkpoint.create.request") {
+    return null;
+  }
+  return { cwd: envelope.message.cwd, requestId: envelope.message.requestId };
+}
+
+async function failNextCheckpointCreateRequest(page: Page): Promise<void> {
+  let failed = false;
+  await page.routeWebSocket(daemonWsRoutePattern(), (browserSocket) => {
+    const serverSocket = browserSocket.connectToServer();
+    browserSocket.onMessage((message) => {
+      if (typeof message === "string") {
+        const request = isCheckpointCreateRequest(message);
+        if (request && !failed) {
+          failed = true;
+          browserSocket.send(
+            JSON.stringify({
+              type: "session",
+              message: {
+                type: "checkout.checkpoint.create.response",
+                payload: {
+                  cwd: request.cwd,
+                  treeOid: null,
+                  capturedAt: null,
+                  error: { code: "UNKNOWN", message: "Couldn't set baseline." },
+                  requestId: request.requestId,
+                },
+              },
+            }),
+          );
+          return;
+        }
+      }
+      serverSocket.send(message);
+    });
+    serverSocket.onMessage((message) => browserSocket.send(message));
+  });
+}
+
+async function holdNextCheckpointCreateRequest(page: Page): Promise<{ release: () => void }> {
+  let releaseHeld: (() => void) | undefined;
+  const held = new Promise<void>((resolve) => {
+    releaseHeld = resolve;
+  });
+  await page.routeWebSocket(daemonWsRoutePattern(), (browserSocket) => {
+    const serverSocket = browserSocket.connectToServer();
+    browserSocket.onMessage((message) => {
+      if (typeof message === "string" && isCheckpointCreateRequest(message)) {
+        void held.then(() => serverSocket.send(message));
+        return;
+      }
+      serverSocket.send(message);
+    });
+    serverSocket.onMessage((message) => browserSocket.send(message));
+  });
+  return {
+    release: () => {
+      releaseHeld?.();
+    },
+  };
+}
+
+async function openChangesOptionsMenu(page: Page): Promise<void> {
+  const panel = page.getByTestId("working-diff-panel").filter({ visible: true });
+  await panel.getByRole("button", { name: "Diff options" }).click();
+}
+
+async function setChangesBaseline(page: Page): Promise<void> {
+  await openChangesOptionsMenu(page);
+  await page.getByTestId("changes-set-baseline").click();
+}
+
 const CHANGES_PREFERENCES_KEY = "@paseo:changes-preferences";
 
 const BEFORE = `import { useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -1258,6 +1366,86 @@ test("collapsing and expanding restores the real horizontal scroll offset", asyn
       page.getByTestId("diff-file-0-horizontal-scroll").evaluate((element) => element.scrollLeft),
     )
     .toBe(retainedOffset);
+});
+
+test("Changes hides since-baseline controls when checkoutCheckpoints is off", async ({ page }) => {
+  const workspace = await createWorkspaceWithCommittedDiff();
+  await hideCheckoutCheckpoints(page);
+  await openWorkspaceChangesSurface(page, workspace);
+
+  const panel = page.getByTestId("working-diff-panel").filter({ visible: true });
+  await panel.getByTestId("changes-diff-status-trigger").click();
+  await expect(page.getByTestId("changes-diff-mode-checkpoint")).toHaveCount(0);
+  await page.keyboard.press("Escape");
+
+  await openChangesOptionsMenu(page);
+  await expect(page.getByTestId("changes-set-baseline")).toHaveCount(0);
+});
+
+test("Changes disables Since baseline until a baseline exists", async ({ page }) => {
+  const workspace = await createWorkspaceWithCommittedDiff();
+  await openWorkspaceChangesSurface(page, workspace);
+
+  const panel = page.getByTestId("working-diff-panel").filter({ visible: true });
+  await panel.getByTestId("changes-diff-status-trigger").click();
+  const checkpointItem = page.getByTestId("changes-diff-mode-checkpoint");
+  await expect(checkpointItem).toBeVisible();
+  await expect(checkpointItem).toBeDisabled();
+  await expect(checkpointItem).toContainText("Set a baseline from the overflow menu.");
+});
+
+test("Changes shows Setting baseline while the checkpoint RPC is in flight", async ({ page }) => {
+  const workspace = await createWorkspaceWithCommittedDiff();
+  const held = await holdNextCheckpointCreateRequest(page);
+  await openWorkspaceChangesSurface(page, workspace);
+
+  await setChangesBaseline(page);
+  await expect(page.getByTestId("changes-set-baseline")).toHaveText("Setting baseline…");
+  held.release();
+  await expect(page.getByTestId("changes-diff-status-trigger")).toContainText("Since baseline");
+});
+
+test("Changes switches to Since baseline after a successful set baseline", async ({ page }) => {
+  const workspace = await createWorkspaceWithCommittedDiff();
+  await openWorkspaceChangesSurface(page, workspace);
+
+  await setChangesBaseline(page);
+  await expect(
+    page
+      .getByTestId("working-diff-panel")
+      .filter({ visible: true })
+      .getByTestId("changes-diff-status-trigger"),
+  ).toContainText("Since baseline");
+});
+
+test("Changes retries a failed set baseline from the in-panel error", async ({ page }) => {
+  const workspace = await createWorkspaceWithCommittedDiff();
+  await failNextCheckpointCreateRequest(page);
+  await openWorkspaceChangesSurface(page, workspace);
+
+  await setChangesBaseline(page);
+  await page.keyboard.press("Escape");
+  const retryError = page.getByTestId("changes-retry-error");
+  await expect(retryError).toContainText("Couldn't set baseline.");
+  await retryError.getByRole("button", { name: "Retry" }).click();
+  await expect(
+    page
+      .getByTestId("working-diff-panel")
+      .filter({ visible: true })
+      .getByTestId("changes-diff-status-trigger"),
+  ).toContainText("Since baseline");
+});
+
+test("Changes shows No changes since baseline when the checkpoint matches HEAD", async ({
+  page,
+}) => {
+  const workspace = await createWorkspaceWithCommittedDiff();
+  await openWorkspaceChangesSurface(page, workspace);
+
+  await setChangesBaseline(page);
+  const panel = page.getByTestId("working-diff-panel").filter({ visible: true });
+  await expect(panel.getByText("No changes since baseline", { exact: true })).toBeVisible();
+  await expect(panel.getByTestId("changes-empty-switch-mode")).toHaveCount(0);
 });
 
 async function useCodeFont(page: Page, codeFontSize: number): Promise<void> {
