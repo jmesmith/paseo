@@ -1,4 +1,5 @@
 import type pino from "pino";
+import type { CheckoutDiffCompare } from "../utils/checkout-git.js";
 import type { SubscribeCheckoutDiffRequest, SessionOutboundMessage } from "./messages.js";
 import type { WorkspaceGitRuntimeSnapshot, WorkspaceGitService } from "./workspace-git-service.js";
 import { expandTilde } from "../utils/path.js";
@@ -15,7 +16,8 @@ type CheckoutDiffWorkspace = Pick<
   | "requestWorkingTreeWatch"
 >;
 
-export type CheckoutDiffCompareInput = SubscribeCheckoutDiffRequest["compare"];
+export type CheckoutDiffCompareInput = SubscribeCheckoutDiffRequest["compare"] &
+  Pick<CheckoutDiffCompare, "capture">;
 
 export type CheckoutDiffSnapshotPayload = Omit<
   Extract<SessionOutboundMessage, { type: "checkout_diff_update" }>["payload"],
@@ -148,12 +150,26 @@ export class CheckoutDiffManager {
   private normalizeCompare(compare: CheckoutDiffCompareInput): CheckoutDiffCompareInput {
     const ignoreWhitespace = compare.ignoreWhitespace === true;
     if (compare.mode === "uncommitted") {
-      return { mode: "uncommitted", ignoreWhitespace };
+      return {
+        mode: "uncommitted",
+        ignoreWhitespace,
+        ...(compare.capture ? { capture: compare.capture } : {}),
+      };
     }
     const trimmedBaseRef = compare.baseRef?.trim();
-    return trimmedBaseRef
-      ? { mode: "base", baseRef: trimmedBaseRef, ignoreWhitespace }
-      : { mode: "base", ignoreWhitespace };
+    if (trimmedBaseRef) {
+      return {
+        mode: "base",
+        baseRef: trimmedBaseRef,
+        ignoreWhitespace,
+        ...(compare.capture ? { capture: compare.capture } : {}),
+      };
+    }
+    return {
+      mode: "base",
+      ignoreWhitespace,
+      ...(compare.capture ? { capture: compare.capture } : {}),
+    };
   }
 
   private buildTargetKey(cwd: string, compare: CheckoutDiffCompareInput): string {
@@ -161,6 +177,7 @@ export class CheckoutDiffManager {
       cwd,
       compare.mode,
       compare.mode === "base" ? (compare.baseRef ?? "") : "",
+      compare.capture?.treeOid ?? "",
       compare.ignoreWhitespace === true,
     ]);
   }
@@ -256,6 +273,7 @@ export class CheckoutDiffManager {
         {
           mode: compare.mode,
           baseRef: compare.baseRef,
+          capture: compare.capture,
           ignoreWhitespace: compare.ignoreWhitespace,
           includeStructured: true,
         },
