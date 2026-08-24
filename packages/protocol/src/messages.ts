@@ -1728,6 +1728,36 @@ export const AgentTimelineListPromptsRequestMessageSchema = z.object({
   requestId: z.string(),
 });
 
+const AgentTurnRecordSchema = z.object({
+  turnRecordId: z.string(),
+  // Provider turnId, bound when startTurn() returns; null for records abandoned
+  // before binding.
+  turnId: z.string().nullable(),
+  startedAt: z.string(),
+  completedAt: z.string().nullable(),
+  // OPEN string, never a closed enum: closed enums in daemon→app payloads break
+  // old apps when extended, and that direction cannot be gated post-ship.
+  // Clients normalize unknown values.
+  outcome: z.string(),
+  hasFrozenDiff: z.boolean(),
+});
+
+export const AgentTurnsListRequestMessageSchema = z.object({
+  type: z.literal("agent.turns.list.request"),
+  agentId: z.string(),
+  requestId: z.string(),
+});
+
+export const AgentTurnsListResponseMessageSchema = z.object({
+  type: z.literal("agent.turns.list.response"),
+  payload: z.object({
+    agentId: z.string(),
+    turns: z.array(AgentTurnRecordSchema),
+    error: z.string().nullable(),
+    requestId: z.string(),
+  }),
+});
+
 export const ProviderSubagentListRequestMessageSchema = z.object({
   type: z.literal("agent.provider_subagents.list.request"),
   parentAgentId: z.string(),
@@ -2013,9 +2043,12 @@ const CheckoutErrorSchema = z.object({
 });
 
 const CheckoutDiffCompareSchema = z.object({
-  mode: z.enum(["uncommitted", "base"]),
+  mode: z.enum(["uncommitted", "base", "checkpoint", "turn"]),
   baseRef: z.string().optional(),
   ignoreWhitespace: z.boolean().optional(),
+  // Used only with mode "turn"; omitted turnId = the agent's latest turn.
+  agentId: z.string().optional(),
+  turnId: z.string().optional(),
 });
 
 export const CheckoutStatusRequestSchema = z.object({
@@ -2152,6 +2185,24 @@ export const CheckoutCommitFileDiffRequestSchema = z.object({
   sha: z.string(),
   path: z.string(),
   requestId: z.string(),
+});
+
+export const CheckoutCheckpointCreateRequestSchema = z.object({
+  type: z.literal("checkout.checkpoint.create.request"),
+  cwd: z.string(),
+  requestId: z.string(),
+});
+
+export const CheckoutCheckpointCreateResponseSchema = z.object({
+  type: z.literal("checkout.checkpoint.create.response"),
+  payload: z.object({
+    cwd: z.string(),
+    // null when error is non-null
+    treeOid: z.string().nullable(),
+    capturedAt: z.string().nullable(),
+    error: CheckoutErrorSchema.nullable(),
+    requestId: z.string(),
+  }),
 });
 
 const GitHubRepoSegmentSchema = z.string().regex(/^[A-Za-z0-9._-]+$/);
@@ -3019,6 +3070,7 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   DaemonUpdateRequestMessageSchema,
   FetchAgentTimelineRequestMessageSchema,
   AgentTimelineListPromptsRequestMessageSchema,
+  AgentTurnsListRequestMessageSchema,
   ProviderSubagentListRequestMessageSchema,
   ProviderSubagentTimelineRequestMessageSchema,
   SetAgentTimelineSubscriptionRequestMessageSchema,
@@ -3047,6 +3099,7 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   CheckoutGithubSetAutoMergeRequestSchema,
   CheckoutCommitsListRequestSchema,
   CheckoutCommitFileDiffRequestSchema,
+  CheckoutCheckpointCreateRequestSchema,
   CheckoutForgeGetCheckDetailsRequestSchema,
   CheckoutGithubGetCheckDetailsRequestSchema,
   CheckoutPrStatusRequestSchema,
@@ -3422,6 +3475,10 @@ export const ServerInfoStatusPayloadSchema = z
         agentProfiles: z.boolean().optional(),
         // COMPAT(agentConfigApply): added in v0.3.2, remove gate after 2027-02-11.
         agentConfigApply: z.boolean().optional(),
+        // COMPAT(checkoutCheckpoints): added in v0.5.2, remove gate after 2027-02-23.
+        checkoutCheckpoints: z.boolean().optional(),
+        // COMPAT(turnDiffs): added in v0.5.2, remove gate after 2027-02-23.
+        turnDiffs: z.boolean().optional(),
       })
       .optional(),
   })
@@ -4702,10 +4759,17 @@ const AheadBehindSchema = z.object({
   behind: z.number(),
 });
 
+const CheckoutCheckpointBaselineSchema = z.object({
+  treeOid: z.string(),
+  capturedAt: z.string(),
+});
+
 const CheckoutStatusCommonSchema = z.object({
   cwd: z.string(),
   error: CheckoutErrorSchema.nullable(),
   requestId: z.string(),
+  // Populated only for git checkouts with an existing manual baseline capture.
+  checkpointBaseline: CheckoutCheckpointBaselineSchema.optional(),
   // The full ref currentBranch tracks, as git resolves `<branch>@{upstream}`:
   // "refs/remotes/origin/main", "refs/remotes/upstream/main" on a fork, or a
   // "refs/heads/..." ref for a branch tracking a local branch. Null when there is no
@@ -6224,6 +6288,7 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   FetchAgentResponseMessageSchema,
   FetchAgentTimelineResponseMessageSchema,
   AgentTimelineListPromptsResponseMessageSchema,
+  AgentTurnsListResponseMessageSchema,
   ProviderSubagentListResponseMessageSchema,
   ProviderSubagentTimelineResponseMessageSchema,
   ProviderSubagentUpdateMessageSchema,
@@ -6285,6 +6350,7 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   CheckoutGithubSetAutoMergeResponseSchema,
   CheckoutCommitsListResponseSchema,
   CheckoutCommitFileDiffResponseSchema,
+  CheckoutCheckpointCreateResponseSchema,
   CheckoutForgeGetCheckDetailsResponseSchema,
   CheckoutGithubGetCheckDetailsResponseSchema,
   CheckoutPrStatusResponseSchema,
@@ -6438,6 +6504,9 @@ export type FetchAgentTimelineResponseMessage = z.infer<
 export type AgentTimelineListPromptsResponseMessage = z.infer<
   typeof AgentTimelineListPromptsResponseMessageSchema
 >;
+export type AgentTurnRecord = z.infer<typeof AgentTurnRecordSchema>;
+export type AgentTurnsListRequestMessage = z.infer<typeof AgentTurnsListRequestMessageSchema>;
+export type AgentTurnsListResponseMessage = z.infer<typeof AgentTurnsListResponseMessageSchema>;
 export type AgentForkContextResponseMessage = z.infer<typeof AgentForkContextResponseMessageSchema>;
 export type CancelAgentResponseMessage = z.infer<typeof CancelAgentResponseMessageSchema>;
 export type SendAgentMessageResponseMessage = z.infer<typeof SendAgentMessageResponseMessageSchema>;
@@ -6641,6 +6710,10 @@ export type CheckoutCommitsListRequest = z.infer<typeof CheckoutCommitsListReque
 export type CheckoutCommitsListResponse = z.infer<typeof CheckoutCommitsListResponseSchema>;
 export type CheckoutCommitFileDiffRequest = z.infer<typeof CheckoutCommitFileDiffRequestSchema>;
 export type CheckoutCommitFileDiffResponse = z.infer<typeof CheckoutCommitFileDiffResponseSchema>;
+export type CheckoutCheckpointCreateRequest = z.infer<typeof CheckoutCheckpointCreateRequestSchema>;
+export type CheckoutCheckpointCreateResponse = z.infer<
+  typeof CheckoutCheckpointCreateResponseSchema
+>;
 export type ParsedDiffFile = z.infer<typeof ParsedDiffFileSchema>;
 export type CheckoutPrCreateRequest = z.infer<typeof CheckoutPrCreateRequestSchema>;
 export type CheckoutPrCreateResponse = z.infer<typeof CheckoutPrCreateResponseSchema>;
