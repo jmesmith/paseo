@@ -1161,6 +1161,38 @@ export function getFocusedBrowserId(layout: WorkspaceLayout | null | undefined):
   return focusedTab?.target.kind === "browser" ? focusedTab.target.browserId : null;
 }
 
+export function getFocusedAgentId(
+  layout: WorkspaceLayout | null | undefined,
+  sidePanelPaneId: string | null,
+): string | null {
+  if (!layout) {
+    return null;
+  }
+  const panes = collectAllPanes(layout.root).filter((pane) => pane.id !== sidePanelPaneId);
+  const focusedPane = panes.find((pane) => pane.id === layout.focusedPaneId) ?? null;
+  const tabsById = new Map(collectAllTabs(layout.root).map((tab) => [tab.tabId, tab]));
+  const focusedTab = focusedPane?.focusedTabId
+    ? (tabsById.get(focusedPane.focusedTabId) ?? null)
+    : null;
+  if (focusedTab?.target.kind === "agent") {
+    return focusedTab.target.agentId;
+  }
+
+  const agentIds: string[] = [];
+  const panesFocusedFirst = focusedPane
+    ? [focusedPane, ...panes.filter((pane) => pane.id !== focusedPane.id)]
+    : panes;
+  for (const pane of panesFocusedFirst) {
+    for (const tabId of pane.tabIds) {
+      const target = tabsById.get(tabId)?.target;
+      if (target?.kind === "agent") {
+        agentIds.push(target.agentId);
+      }
+    }
+  }
+  return agentIds.length === 1 ? agentIds[0] : null;
+}
+
 export function createDefaultLayout(): WorkspaceLayout {
   return {
     root: createPaneNode({ id: DEFAULT_PANE_ID, tabs: [createNewWorkspaceTab()] }),

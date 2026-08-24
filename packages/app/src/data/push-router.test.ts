@@ -259,6 +259,70 @@ describe("server data push router", () => {
     unmount();
   });
 
+  it("subscribes a pinned latest-turn query and preserves turn state updates", () => {
+    const queryClient = new QueryClient();
+    const fake = createFakeClient();
+    const serverId = "server-1";
+    const cwd = "/repo";
+    const agentId = "agent-1";
+    const queryKey = checkoutDiffQueryKey(serverId, cwd, "turn", undefined, false, agentId);
+    const subscriptionId = `checkoutDiff:${JSON.stringify(queryKey)}`;
+    const observer = new QueryObserver(queryClient, {
+      queryKey,
+      queryFn: skipToken,
+      enabled: true,
+      gcTime: Infinity,
+      staleTime: Infinity,
+      meta: checkoutDiffPushRoute({
+        enabled: true,
+        serverId,
+        subscriptionId,
+        cwd,
+        compare: { mode: "turn", agentId },
+      }),
+    });
+    const unsubscribeObserver = observer.subscribe(() => undefined);
+    const unmount = mountServerDataPushRouter({ client: fake.client, queryClient, serverId });
+
+    expect(fake.subscribeCheckoutDiffCalls).toEqual([
+      { cwd, compare: { mode: "turn", agentId }, subscriptionId },
+    ]);
+
+    fake.emit({
+      type: "subscribe_checkout_diff_response",
+      payload: {
+        subscriptionId,
+        cwd,
+        files: [],
+        error: null,
+        turnState: "active",
+        requestId: "turn-diff-1",
+      },
+    });
+    expect(queryClient.getQueryData(queryKey)).toEqual({
+      cwd,
+      files: [],
+      error: null,
+      turnState: "active",
+      requestId: "turn-diff-1",
+    });
+
+    fake.emit({
+      type: "checkout_diff_update",
+      payload: { subscriptionId, cwd, files: [], error: null, turnState: "completed" },
+    });
+    expect(queryClient.getQueryData(queryKey)).toEqual({
+      cwd,
+      files: [],
+      error: null,
+      turnState: "completed",
+      requestId: `subscription:${subscriptionId}`,
+    });
+
+    unsubscribeObserver();
+    unmount();
+  });
+
   it("does not retry failed subscriptions on unrelated cache events", async () => {
     const queryClient = new QueryClient();
     const fake = createFakeClient({ rejectCheckoutDiffSubscribe: true });

@@ -10,13 +10,21 @@ export function isGitCompareMode(mode: ChangesCompareMode): mode is GitCompareMo
   return mode === "uncommitted" || mode === "base";
 }
 
+interface ResolveChangesCompareModeInput {
+  checkpointsEnabled: boolean;
+  turnDiffsEnabled: boolean;
+  captureSelection: CaptureCompareSelection | null;
+  gitDiffMode: GitCompareMode;
+}
+
 export function resolveChangesCompareMode(
-  checkpointsEnabled: boolean,
-  captureSelection: CaptureCompareSelection | null,
-  gitDiffMode: GitCompareMode,
+  input: ResolveChangesCompareModeInput,
 ): ChangesCompareMode {
-  if (checkpointsEnabled && captureSelection?.kind === "checkpoint") {
+  if (input.checkpointsEnabled && input.captureSelection?.kind === "checkpoint") {
     return "checkpoint";
   }
-  return gitDiffMode;
+  if (input.turnDiffsEnabled && input.captureSelection?.kind === "turn") {
+    return "turn";
+  }
+  return input.gitDiffMode;
 }

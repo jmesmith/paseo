@@ -5,6 +5,7 @@ import { type Locator, type Page } from "@playwright/test";
 import { buildHostWorkspaceRoute, buildSettingsSectionRoute } from "../../src/utils/host-routes";
 import { test, expect } from "../support/fixtures";
 import { daemonWsRoutePattern } from "../support/helpers/daemon-port";
+import { openAgentRoute, seedMockAgentWorkspace } from "../support/helpers/mock-agent";
 import { getServerId } from "../support/helpers/server-id";
 import { connectSeedClient } from "../support/helpers/seed-client";
 import { createTempGitRepo } from "../support/helpers/workspace";
@@ -103,6 +104,111 @@ async function hideCheckoutCheckpoints(page: Page): Promise<void> {
           ...envelope.message.payload.features,
           checkoutCheckpoints: false,
         };
+      }
+      browserSocket.send(JSON.stringify(envelope));
+    });
+  });
+}
+
+async function hideTurnDiffs(page: Page): Promise<void> {
+  await page.routeWebSocket(daemonWsRoutePattern(), (browserSocket) => {
+    const serverSocket = browserSocket.connectToServer();
+    browserSocket.onMessage((message) => serverSocket.send(message));
+    serverSocket.onMessage((message) => {
+      if (typeof message !== "string") {
+        browserSocket.send(message);
+        return;
+      }
+      const envelope = JSON.parse(message) as {
+        message?: {
+          type?: string;
+          payload?: { status?: string; features?: Record<string, unknown> };
+        };
+      };
+      if (
+        envelope.message?.type === "status" &&
+        envelope.message.payload?.status === "server_info"
+      ) {
+        delete envelope.message.payload.features?.turnDiffs;
+      }
+      browserSocket.send(JSON.stringify(envelope));
+    });
+  });
+}
+
+interface TurnDiffResponseOverride {
+  diffTooLarge?: boolean;
+  errorMessage?: string;
+  turnState?: string;
+}
+
+async function overrideTurnDiffResponse(
+  page: Page,
+  responseOverride: TurnDiffResponseOverride,
+): Promise<void> {
+  const turnSubscriptionIds = new Set<string>();
+  await page.routeWebSocket(daemonWsRoutePattern(), (browserSocket) => {
+    const serverSocket = browserSocket.connectToServer();
+    browserSocket.onMessage((message) => {
+      if (typeof message === "string") {
+        const envelope = JSON.parse(message) as {
+          message?: {
+            type?: string;
+            subscriptionId?: string;
+            compare?: { mode?: string };
+          };
+        };
+        const request = envelope.message;
+        if (
+          request?.type === "subscribe_checkout_diff_request" &&
+          request.compare?.mode === "turn" &&
+          request.subscriptionId
+        ) {
+          turnSubscriptionIds.add(request.subscriptionId);
+        }
+      }
+      serverSocket.send(message);
+    });
+    serverSocket.onMessage((message) => {
+      if (typeof message !== "string") {
+        browserSocket.send(message);
+        return;
+      }
+      const envelope = JSON.parse(message) as {
+        message?: {
+          type?: string;
+          payload?: {
+            subscriptionId?: string;
+            files?: unknown[];
+            error?: unknown;
+            diffTooLarge?: boolean;
+            turnState?: string;
+          };
+        };
+      };
+      const response = envelope.message;
+      const subscriptionId = response?.payload?.subscriptionId;
+      if (
+        (response?.type === "subscribe_checkout_diff_response" ||
+          response?.type === "checkout_diff_update") &&
+        subscriptionId &&
+        turnSubscriptionIds.has(subscriptionId)
+      ) {
+        const payload = response.payload!;
+        payload.files = [];
+        payload.error = responseOverride.errorMessage
+          ? { code: "UNKNOWN", message: responseOverride.errorMessage }
+          : null;
+        if (responseOverride.diffTooLarge === undefined) {
+          delete payload.diffTooLarge;
+        } else {
+          payload.diffTooLarge = responseOverride.diffTooLarge;
+        }
+        if (responseOverride.turnState === undefined) {
+          delete payload.turnState;
+        } else {
+          payload.turnState = responseOverride.turnState;
+        }
       }
       browserSocket.send(JSON.stringify(envelope));
     });
@@ -1448,6 +1554,88 @@ test("Changes shows No changes since baseline when the checkpoint matches HEAD",
   await expect(panel.getByTestId("changes-empty-switch-mode")).toHaveCount(0);
 });
 
+test("Changes hides Latest turn when turnDiffs is absent", async ({ page }) => {
+  const workspace = await createWorkspaceWithCommittedDiff();
+  await hideTurnDiffs(page);
+  await openWorkspaceChangesSurface(page, workspace);
+
+  const panel = page.getByTestId("working-diff-panel").filter({ visible: true });
+  await panel.getByTestId("changes-diff-status-trigger").click();
+  await expect(page.getByTestId("changes-diff-mode-turn")).toHaveCount(0);
+});
+
+test("Changes disables Latest turn when no agent tab is focused", async ({ page }) => {
+  const workspace = await createWorkspaceWithCommittedDiff();
+  await openWorkspaceChangesSurface(page, workspace);
+
+  const panel = page.getByTestId("working-diff-panel").filter({ visible: true });
+  await panel.getByTestId("changes-diff-status-trigger").click();
+  const turnItem = page.getByTestId("changes-diff-mode-turn");
+  await expect(turnItem).toBeDisabled();
+  await expect(turnItem).toContainText("Focus an agent tab to see its latest turn.");
+});
+
+test("Changes selects Latest turn for the sole main-pane agent", async ({ page }) => {
+  await openAgentChangesSurface(page);
+
+  const panel = page.getByTestId("working-diff-panel").filter({ visible: true });
+  const trigger = panel.getByTestId("changes-diff-status-trigger");
+  await trigger.click();
+  const turnItem = page.getByTestId("changes-diff-mode-turn");
+  await expect(turnItem).toBeEnabled();
+  await turnItem.click();
+  await expect(trigger).toContainText("Latest turn");
+  await expect(panel.getByText("No turns yet", { exact: true })).toBeVisible();
+  await expect(panel.getByTestId("changes-empty-switch-mode")).toBeVisible();
+});
+
+test("Changes shows the active Latest turn empty state", async ({ page }) => {
+  await overrideTurnDiffResponse(page, { turnState: "active" });
+  await openAgentChangesSurface(page);
+  await selectLatestTurn(page);
+
+  await expect(
+    page
+      .getByTestId("working-diff-panel")
+      .filter({ visible: true })
+      .getByText("No changes yet", { exact: true }),
+  ).toBeVisible();
+});
+
+test("Changes shows the completed Latest turn empty state", async ({ page }) => {
+  await overrideTurnDiffResponse(page, { turnState: "completed" });
+  await openAgentChangesSurface(page);
+  await selectLatestTurn(page);
+
+  await expect(
+    page
+      .getByTestId("working-diff-panel")
+      .filter({ visible: true })
+      .getByText("This turn didn't change files", { exact: true }),
+  ).toBeVisible();
+});
+
+test("Changes shows the large-diff state for Latest turn", async ({ page }) => {
+  await overrideTurnDiffResponse(page, { diffTooLarge: true, turnState: "completed" });
+  await openAgentChangesSurface(page);
+  await selectLatestTurn(page);
+
+  await expect(page.getByTestId("diff-too-large")).toBeVisible();
+});
+
+test("Changes shows a retry error when a turn diff is unavailable", async ({ page }) => {
+  await overrideTurnDiffResponse(page, {
+    errorMessage: "Injected turn capture failure",
+    turnState: "captureFailed",
+  });
+  await openAgentChangesSurface(page);
+  await selectLatestTurn(page);
+
+  const retryError = page.getByTestId("changes-retry-error");
+  await expect(retryError).toBeVisible();
+  await expect(retryError).toContainText("Turn diff unavailable.");
+});
+
 async function useCodeFont(page: Page, codeFontSize: number): Promise<void> {
   await page.addInitScript(
     ({ settingsKey, fontSize }) => {
@@ -1688,6 +1876,29 @@ async function openWorkspaceChangesSurface(page: Page, workspace: DirtyWorkspace
   await page.goto(buildHostWorkspaceRoute(getServerId(), workspace.id));
   await waitForWorkspaceTabsVisible(page);
   await openChangesPanel(page);
+}
+
+async function openAgentChangesSurface(page: Page): Promise<void> {
+  const agent = await seedMockAgentWorkspace({
+    repoPrefix: "changes-turn-diff-",
+    title: "Turn diff agent",
+  });
+  cleanupTasks.push({
+    run: async () => {
+      await agent.cleanup().catch(() => undefined);
+    },
+  });
+  await page.setViewportSize({ width: 1400, height: 900 });
+  await openAgentRoute(page, agent);
+  await waitForWorkspaceTabsVisible(page);
+  await openChangesPanel(page);
+}
+
+async function selectLatestTurn(page: Page): Promise<void> {
+  const panel = page.getByTestId("working-diff-panel").filter({ visible: true });
+  await panel.getByTestId("changes-diff-status-trigger").click();
+  await page.getByTestId("changes-diff-mode-turn").click();
+  await expect(panel.getByTestId("changes-diff-status-trigger")).toContainText("Latest turn");
 }
 
 async function openSelectionWorkspaceChanges(page: Page, workspace: DirtyWorkspace): Promise<void> {

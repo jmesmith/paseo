@@ -451,6 +451,9 @@ function applyCheckoutDiffUpdate(input: {
       ...(input.message.payload.diffTooLarge !== undefined
         ? { diffTooLarge: input.message.payload.diffTooLarge }
         : {}),
+      ...(input.message.payload.turnState !== undefined
+        ? { turnState: input.message.payload.turnState }
+        : {}),
       requestId: `subscription:${input.message.payload.subscriptionId}`,
     },
   });
@@ -473,6 +476,9 @@ function applyCheckoutDiffSubscribeResponse(input: {
       error: input.message.payload.error,
       ...(input.message.payload.diffTooLarge !== undefined
         ? { diffTooLarge: input.message.payload.diffTooLarge }
+        : {}),
+      ...(input.message.payload.turnState !== undefined
+        ? { turnState: input.message.payload.turnState }
         : {}),
       requestId: input.message.payload.requestId,
     },
@@ -699,7 +705,9 @@ function readCheckoutDiffCompare(value: unknown): CheckoutDiffCompare | null {
   const mode = value.mode;
   const baseRef = value.baseRef;
   const ignoreWhitespace = value.ignoreWhitespace;
-  if (mode !== "uncommitted" && mode !== "base") {
+  const agentId = value.agentId;
+  const turnId = value.turnId;
+  if (mode !== "uncommitted" && mode !== "base" && mode !== "checkpoint" && mode !== "turn") {
     return null;
   }
   if (baseRef !== undefined && typeof baseRef !== "string") {
@@ -708,10 +716,18 @@ function readCheckoutDiffCompare(value: unknown): CheckoutDiffCompare | null {
   if (ignoreWhitespace !== undefined && typeof ignoreWhitespace !== "boolean") {
     return null;
   }
+  if (agentId !== undefined && typeof agentId !== "string") {
+    return null;
+  }
+  if (turnId !== undefined && typeof turnId !== "string") {
+    return null;
+  }
   return {
     mode,
     ...(baseRef ? { baseRef } : {}),
     ...(ignoreWhitespace !== undefined ? { ignoreWhitespace } : {}),
+    ...(agentId ? { agentId } : {}),
+    ...(turnId ? { turnId } : {}),
   };
 }
 
@@ -725,7 +741,9 @@ function areCheckoutDiffRoutesEqual(
     left.cwd === right.cwd &&
     left.compare.mode === right.compare.mode &&
     left.compare.baseRef === right.compare.baseRef &&
-    left.compare.ignoreWhitespace === right.compare.ignoreWhitespace
+    left.compare.ignoreWhitespace === right.compare.ignoreWhitespace &&
+    left.compare.agentId === right.compare.agentId &&
+    left.compare.turnId === right.compare.turnId
   );
 }
 
@@ -736,7 +754,9 @@ function isCheckoutDiffQueryKeyForRoute(queryKey: QueryKey, route: CheckoutDiffR
     queryKey[2] === route.cwd &&
     queryKey[3] === route.compare.mode &&
     queryKey[4] === (route.compare.baseRef ?? "") &&
-    queryKey[5] === (route.compare.ignoreWhitespace === true)
+    queryKey[5] === (route.compare.ignoreWhitespace === true) &&
+    queryKey[6] === (route.compare.agentId ?? "") &&
+    queryKey[7] === (route.compare.turnId ?? "")
   );
 }
 

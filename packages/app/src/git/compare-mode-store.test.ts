@@ -57,4 +57,17 @@ describe("compare-mode store", () => {
     expect(expired.diffModeOverrides).toEqual({});
     expect(useCompareModeStore.getState().selectionsByScope[scopeKey]?.kind).toBe("checkpoint");
   });
+
+  it("pins the selected agent in a latest-turn selection", () => {
+    const scopeKey = "review:server-1:/repo:surface=panel";
+    useCompareModeStore.getState().setCaptureSelection(scopeKey, {
+      kind: "turn",
+      agentId: "agent-focused-at-selection",
+    });
+
+    expect(useCompareModeStore.getState().selectionsByScope[scopeKey]).toEqual({
+      kind: "turn",
+      agentId: "agent-focused-at-selection",
+    });
+  });
 });

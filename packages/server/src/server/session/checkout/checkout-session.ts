@@ -605,11 +605,8 @@ export class CheckoutSession {
       try {
         const resolved = await this.turnDiffs.resolveTurn(agentId, msg.compare.turnId);
         if (!resolved) {
-          snapshot = {
-            cwd,
-            files: [],
-            error: toCheckoutError(new Error(`No turn diffs found for agent ${agentId}`)),
-          };
+          // An agent with no recorded turns is an empty state, not a failure.
+          snapshot = { cwd, files: [], error: null, turnState: "none" };
         } else if (resolved.kind === "unavailable") {
           snapshot = {
             cwd,

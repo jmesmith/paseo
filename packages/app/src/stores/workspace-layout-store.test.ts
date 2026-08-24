@@ -29,6 +29,7 @@ import {
   findPaneById,
   findPaneContainingTab,
   FOCUSED_PANE_PLACEMENT,
+  getFocusedAgentId,
   getFocusedBrowserId,
   getTreeDepth,
   insertSplit,
@@ -250,6 +251,100 @@ describe("workspace-layout-store helpers", () => {
     });
 
     expect(getFocusedBrowserId({ root, focusedPaneId: "main" })).toBeNull();
+  });
+
+  it("returns the agent focused in the main pane", () => {
+    const root = createPane({
+      id: "main",
+      tabIds: ["agent-a"],
+      focusedTabId: "agent-a",
+      targetsByTabId: { "agent-a": { kind: "agent", agentId: "agent-a" } },
+    });
+
+    expect(getFocusedAgentId({ root, focusedPaneId: "main" }, "explorer")).toBe("agent-a");
+  });
+
+  it("uses the sole main-pane agent while Changes is focused in the side panel", () => {
+    const root: SplitNode = {
+      kind: "group",
+      group: {
+        id: "group-root",
+        direction: "horizontal",
+        sizes: [0.7, 0.3],
+        children: [
+          createPane({
+            id: "main",
+            tabIds: ["agent-a"],
+            targetsByTabId: { "agent-a": { kind: "agent", agentId: "agent-a" } },
+          }),
+          createPane({
+            id: "explorer",
+            tabIds: ["changes"],
+            targetsByTabId: { changes: { kind: "working_diff" } },
+          }),
+        ],
+      },
+    };
+
+    expect(getFocusedAgentId({ root, focusedPaneId: "explorer" }, "explorer")).toBe("agent-a");
+  });
+
+  it("returns null when Changes is focused and two main panes contain agents", () => {
+    const root: SplitNode = {
+      kind: "group",
+      group: {
+        id: "group-root",
+        direction: "horizontal",
+        sizes: [0.35, 0.35, 0.3],
+        children: [
+          createPane({
+            id: "left",
+            tabIds: ["agent-a"],
+            targetsByTabId: { "agent-a": { kind: "agent", agentId: "agent-a" } },
+          }),
+          createPane({
+            id: "right",
+            tabIds: ["agent-b"],
+            targetsByTabId: { "agent-b": { kind: "agent", agentId: "agent-b" } },
+          }),
+          createPane({
+            id: "explorer",
+            tabIds: ["changes"],
+            targetsByTabId: { changes: { kind: "working_diff" } },
+          }),
+        ],
+      },
+    };
+
+    expect(getFocusedAgentId({ root, focusedPaneId: "explorer" }, "explorer")).toBeNull();
+  });
+
+  it("returns null when no visible main pane contains an agent", () => {
+    const root: SplitNode = {
+      kind: "group",
+      group: {
+        id: "group-root",
+        direction: "horizontal",
+        sizes: [0.5, 0.5],
+        children: [
+          createPane({
+            id: "main",
+            tabIds: ["browser-a"],
+            targetsByTabId: { "browser-a": { kind: "browser", browserId: "browser-a" } },
+          }),
+          createPane({
+            id: "hidden",
+            tabIds: ["agent-hidden"],
+            hidden: true,
+            targetsByTabId: {
+              "agent-hidden": { kind: "agent", agentId: "agent-hidden" },
+            },
+          }),
+        ],
+      },
+    };
+
+    expect(getFocusedAgentId({ root, focusedPaneId: "main" }, "explorer")).toBeNull();
   });
 
   it("keeps tabs in hidden panes while excluding those panes from focus helpers", () => {

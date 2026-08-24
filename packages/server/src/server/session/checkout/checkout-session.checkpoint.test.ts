@@ -217,7 +217,7 @@ describe("CheckoutSession manual baselines", () => {
     ]);
   });
 
-  test("returns a subscription error when an agent has no turn records", async () => {
+  test("reports an empty none turn state when an agent has no turn records", async () => {
     await checkout.handleSubscribeDiffRequest({
       type: "subscribe_checkout_diff_request",
       subscriptionId: "turn-diff",
@@ -233,7 +233,8 @@ describe("CheckoutSession manual baselines", () => {
           subscriptionId: "turn-diff",
           cwd: repo,
           files: [],
-          error: { code: "UNKNOWN", message: "No turn diffs found for agent agent-1" },
+          error: null,
+          turnState: "none",
           requestId: "subscribe-turn",
         },
       },

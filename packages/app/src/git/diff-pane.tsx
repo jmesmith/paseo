@@ -75,7 +75,12 @@ import {
   paneContentToolbarIconSize,
   paneContentToolbarIconButtonStyle,
 } from "@/components/ui/pane-content-toolbar";
-import { FOCUSED_PANE_PLACEMENT, useWorkspaceLayoutStore } from "@/stores/workspace-layout-store";
+import {
+  FOCUSED_PANE_PLACEMENT,
+  getFocusedAgentId,
+  selectSidePanelPaneId,
+  useWorkspaceLayoutStore,
+} from "@/stores/workspace-layout-store";
 import type { WorkspaceTabPlacement } from "@/stores/workspace-layout-actions";
 import type { WorkspaceTabTarget } from "@/workspace-tabs/model";
 import { buildWorkspaceTabPersistenceKey } from "@/workspace-tabs/model";
@@ -323,21 +328,32 @@ function resolveGitDiffErrorMessage(
 
 function computeCaptureRetryError(input: {
   actionError: string | null;
-  gitCompare: boolean;
+  diffMode: ChangesCompareMode;
   diffPayloadError: { message: string } | null | undefined;
+  turnState: string | undefined;
   unavailableMessage: string;
   onRetry: () => void;
 }): { message: string; onRetry: () => void } | null {
   if (input.actionError) {
     return { message: input.actionError, onRetry: input.onRetry };
   }
-  if (!input.gitCompare && input.diffPayloadError) {
+  if (isGitCompareMode(input.diffMode) || !input.diffPayloadError) {
+    return null;
+  }
+  if (input.diffMode === "turn" && input.turnState) {
     return {
-      message: input.diffPayloadError.message || input.unavailableMessage,
+      message: input.unavailableMessage,
       onRetry: input.onRetry,
     };
   }
-  return null;
+  return {
+    message: input.diffPayloadError.message || input.unavailableMessage,
+    onRetry: input.onRetry,
+  };
+}
+
+function isNoTurnsEmptyState(diffMode: ChangesCompareMode, turnState: string | undefined): boolean {
+  return diffMode === "turn" && turnState === "none";
 }
 
 interface DiffModeMenuProps {
@@ -346,15 +362,26 @@ interface DiffModeMenuProps {
   testIDPrefix?: string;
   checkpointsEnabled?: boolean;
   hasCheckpointBaseline?: boolean;
+  turnDiffsEnabled?: boolean;
+  hasFocusedAgent?: boolean;
   onSelectUncommitted: () => void;
   onSelectBase: () => void;
   onSelectCheckpoint?: () => void;
+  onSelectTurn?: () => void;
 }
 
 function diffModeTriggerLabel(
   diffMode: ChangesCompareMode,
-  labels: { uncommitted: string; committed: string; sinceBaseline: string },
+  labels: {
+    uncommitted: string;
+    committed: string;
+    sinceBaseline: string;
+    latestTurn: string;
+  },
 ): string {
+  if (diffMode === "turn") {
+    return labels.latestTurn;
+  }
   if (diffMode === "checkpoint") {
     return labels.sinceBaseline;
   }
@@ -370,15 +397,19 @@ export function DiffModeMenu({
   testIDPrefix = "changes-diff",
   checkpointsEnabled = false,
   hasCheckpointBaseline = false,
+  turnDiffsEnabled = false,
+  hasFocusedAgent = false,
   onSelectUncommitted,
   onSelectBase,
   onSelectCheckpoint,
+  onSelectTurn,
 }: DiffModeMenuProps) {
   const { t } = useTranslation();
   const triggerStyle = useMemo(() => buildDiffModeTriggerStyle(), []);
   const uncommittedLabel = t("workspace.git.diff.uncommitted");
   const committedLabel = t("workspace.git.diff.committed");
   const sinceBaselineLabel = t("workspace.git.diff.sinceBaseline");
+  const latestTurnLabel = t("workspace.git.diff.latestTurn");
   return (
     <DropdownMenu>
       <DropdownMenuTrigger
@@ -392,6 +423,7 @@ export function DiffModeMenu({
             uncommitted: uncommittedLabel,
             committed: committedLabel,
             sinceBaseline: sinceBaselineLabel,
+            latestTurn: latestTurnLabel,
           })}
         </Text>
         <ThemedChevronDown size={12} uniProps={foregroundMutedIconColorMapping} />
@@ -413,22 +445,37 @@ export function DiffModeMenu({
         >
           {committedLabel}
         </DropdownMenuItem>
-        {checkpointsEnabled ? (
+        {checkpointsEnabled || turnDiffsEnabled ? (
           <>
             <DropdownMenuSeparator />
-            <DropdownMenuItem
-              testID={`${testIDPrefix}-mode-checkpoint`}
-              selected={diffMode === "checkpoint"}
-              disabled={!hasCheckpointBaseline}
-              description={
-                hasCheckpointBaseline
-                  ? undefined
-                  : t("workspace.git.diff.sinceBaselineNoBaselineDescription")
-              }
-              onSelect={onSelectCheckpoint}
-            >
-              {sinceBaselineLabel}
-            </DropdownMenuItem>
+            {checkpointsEnabled ? (
+              <DropdownMenuItem
+                testID={`${testIDPrefix}-mode-checkpoint`}
+                selected={diffMode === "checkpoint"}
+                disabled={!hasCheckpointBaseline}
+                description={
+                  hasCheckpointBaseline
+                    ? undefined
+                    : t("workspace.git.diff.sinceBaselineNoBaselineDescription")
+                }
+                onSelect={onSelectCheckpoint}
+              >
+                {sinceBaselineLabel}
+              </DropdownMenuItem>
+            ) : null}
+            {turnDiffsEnabled ? (
+              <DropdownMenuItem
+                testID={`${testIDPrefix}-mode-turn`}
+                selected={diffMode === "turn"}
+                disabled={!hasFocusedAgent}
+                description={
+                  hasFocusedAgent ? undefined : t("workspace.git.diff.latestTurnNoAgentDescription")
+                }
+                onSelect={onSelectTurn}
+              >
+                {latestTurnLabel}
+              </DropdownMenuItem>
+            ) : null}
           </>
         ) : null}
       </DropdownMenuContent>
@@ -447,6 +494,8 @@ interface ChangesToolbarProps {
   diffMode: ChangesCompareMode;
   checkpointsEnabled: boolean;
   hasCheckpointBaseline: boolean;
+  turnDiffsEnabled: boolean;
+  hasFocusedAgent: boolean;
   gitActions: GitActions;
   hasFiles: boolean;
   hideWhitespace: boolean;
@@ -467,6 +516,7 @@ interface ChangesToolbarProps {
   onSelectBase: () => void;
   onSelectUncommitted: () => void;
   onSelectCheckpoint: () => void;
+  onSelectTurn: () => void;
   onSetBaseline: () => void;
   onToggleChangesTab: () => void;
   onToggleDesktopTree: () => void;
@@ -504,9 +554,12 @@ function ChangesToolbar(props: ChangesToolbarProps) {
           committedDescription={committedDescription}
           checkpointsEnabled={props.checkpointsEnabled}
           hasCheckpointBaseline={props.hasCheckpointBaseline}
+          turnDiffsEnabled={props.turnDiffsEnabled}
+          hasFocusedAgent={props.hasFocusedAgent}
           onSelectUncommitted={onSelectUncommitted}
           onSelectBase={onSelectBase}
           onSelectCheckpoint={props.onSelectCheckpoint}
+          onSelectTurn={props.onSelectTurn}
         />
         <BranchSwitcher
           currentBranchName={branchName}
@@ -723,14 +776,25 @@ const ThemedRotateCw = withUnistyles(RotateCw);
 function computeEmptyMessage(
   hideWhitespace: boolean,
   diffMode: ChangesCompareMode,
+  turnState: string | undefined,
+  noTurns: boolean,
   baseRefLabel: string,
   labels: {
     hiddenWhitespace: string;
     uncommitted: string;
     againstBase: (baseRefLabel: string) => string;
     sinceBaseline: string;
+    noTurns: string;
+    activeTurn: string;
+    completedTurn: string;
   },
 ): string {
+  if (diffMode === "turn") {
+    if (noTurns) {
+      return labels.noTurns;
+    }
+    return turnState === "active" ? labels.activeTurn : labels.completedTurn;
+  }
   if (hideWhitespace) {
     return labels.hiddenWhitespace;
   }
@@ -866,13 +930,23 @@ interface ChangesEmptyAction {
 function computeChangesEmptyAction(input: {
   hideWhitespace: boolean;
   diffMode: ChangesCompareMode;
+  noTurns: boolean;
   status: CheckoutStatusPayload | null;
   seeUncommittedLabel: string;
   seeCommittedLabel: string;
   selectUncommitted: () => void;
   selectBase: () => void;
 }): ChangesEmptyAction | null {
-  if (input.hideWhitespace || !input.status?.isGit || !isGitCompareMode(input.diffMode)) {
+  if (!input.status?.isGit) {
+    return null;
+  }
+  if (input.diffMode === "turn" && input.noTurns) {
+    if ((input.status.aheadBehind?.ahead ?? 0) > 0 && !input.status.isDirty) {
+      return { label: input.seeCommittedLabel, onPress: input.selectBase };
+    }
+    return { label: input.seeUncommittedLabel, onPress: input.selectUncommitted };
+  }
+  if (input.hideWhitespace || !isGitCompareMode(input.diffMode)) {
     return null;
   }
   if (input.diffMode === "base" && input.status.isDirty) {
@@ -1200,6 +1274,26 @@ function useDiffTabNavigation({
   };
 }
 
+function useFocusedChangesAgentId(
+  serverId: string,
+  workspaceId: string | null | undefined,
+): string | null {
+  const workspaceKey = useMemo(
+    () => (workspaceId ? buildWorkspaceTabPersistenceKey({ serverId, workspaceId }) : null),
+    [serverId, workspaceId],
+  );
+  const workspaceLayout = useWorkspaceLayoutStore((layoutState) =>
+    workspaceKey ? (layoutState.layoutByWorkspace[workspaceKey] ?? null) : null,
+  );
+  const sidePanelPaneId = useWorkspaceLayoutStore((layoutState) =>
+    workspaceKey ? selectSidePanelPaneId(layoutState, workspaceKey) : null,
+  );
+  return useMemo(
+    () => getFocusedAgentId(workspaceLayout, sidePanelPaneId),
+    [sidePanelPaneId, workspaceLayout],
+  );
+}
+
 export function ChangesSurface({
   serverId,
   workspaceId,
@@ -1218,6 +1312,7 @@ export function ChangesSurface({
   const { t } = useTranslation();
   const isMobile = useIsCompactFormFactor();
   const canUseSplitLayout = isWeb && !isMobile;
+  const focusedAgentId = useFocusedChangesAgentId(serverId, workspaceId);
   const instanceState = changesState ?? defaultChangesState;
   const updateState = onStateChange ?? noopStateChange;
   const wrapLines = instanceState.wrapLines;
@@ -1295,6 +1390,7 @@ export function ChangesSurface({
   }, [cwd, isRefreshing, runRefresh, serverId, t, toast]);
 
   const checkpointsEnabled = useHostFeature(serverId, "checkoutCheckpoints");
+  const turnDiffsEnabled = useHostFeature(serverId, "turnDiffs");
   const [queryScope, setQueryScope] = useState(0);
   const {
     status,
@@ -1308,9 +1404,11 @@ export function ChangesSurface({
     selectUncommitted: handleSelectUncommitted,
     selectBase: handleSelectBase,
     selectCheckpoint: handleSelectCheckpoint,
+    selectTurn: handleSelectTurn,
     files,
     diffPayloadError,
     diffTooLarge,
+    turnState,
     isDiffLoading,
     reviewActions,
     reviewAttachment,
@@ -1322,6 +1420,7 @@ export function ChangesSurface({
     enabled: enabled !== false,
     queryScope: String(queryScope),
     modeScope,
+    focusedAgentId,
   });
   const gitCompare = isGitCompareMode(diffMode);
   const hasCheckpointBaseline = Boolean(status?.checkpointBaseline);
@@ -1520,16 +1619,18 @@ export function ChangesSurface({
     [updateCollapsedFilePaths],
   );
   const diffErrorMessage = resolveGitDiffErrorMessage(gitCompare, diffPayloadError);
+  const noTurns = isNoTurnsEmptyState(diffMode, turnState);
   const retryError = useMemo(
     () =>
       computeCaptureRetryError({
         actionError: checkpointActionError,
-        gitCompare,
+        diffMode,
         diffPayloadError,
+        turnState,
         unavailableMessage: t("workspace.git.diff.turnDiffUnavailable"),
         onRetry: handleRetryError,
       }),
-    [checkpointActionError, diffPayloadError, gitCompare, handleRetryError, t],
+    [checkpointActionError, diffMode, diffPayloadError, handleRetryError, t, turnState],
   );
   const prErrorMessage = computePrErrorMessage(githubFeaturesEnabled, prPayloadError);
   const baseRefLabel = useMemo(
@@ -1545,15 +1646,26 @@ export function ChangesSurface({
     () => computeCommittedDiffDescription(branchLabel, baseRefLabel),
     [baseRefLabel, branchLabel],
   );
-  const emptyMessage = computeEmptyMessage(instanceState.hideWhitespace, diffMode, baseRefLabel, {
-    hiddenWhitespace: t("workspace.git.diff.emptyHiddenWhitespace"),
-    uncommitted: t("workspace.git.diff.emptyUncommitted"),
-    againstBase: (label) => t("workspace.git.diff.emptyAgainstBase", { baseRef: label }),
-    sinceBaseline: t("workspace.git.diff.emptySinceBaseline"),
-  });
+  const emptyMessage = computeEmptyMessage(
+    instanceState.hideWhitespace,
+    diffMode,
+    turnState,
+    noTurns,
+    baseRefLabel,
+    {
+      hiddenWhitespace: t("workspace.git.diff.emptyHiddenWhitespace"),
+      uncommitted: t("workspace.git.diff.emptyUncommitted"),
+      againstBase: (label) => t("workspace.git.diff.emptyAgainstBase", { baseRef: label }),
+      sinceBaseline: t("workspace.git.diff.emptySinceBaseline"),
+      noTurns: t("workspace.git.diff.emptyNoTurns"),
+      activeTurn: t("workspace.git.diff.emptyActiveTurn"),
+      completedTurn: t("workspace.git.diff.emptyCompletedTurn"),
+    },
+  );
   const emptyAction = computeChangesEmptyAction({
     hideWhitespace: instanceState.hideWhitespace,
     diffMode,
+    noTurns,
     status,
     seeUncommittedLabel: t("workspace.git.diff.seeUncommittedChanges"),
     seeCommittedLabel: t("workspace.git.diff.seeCommittedChanges"),
@@ -1618,6 +1730,8 @@ export function ChangesSurface({
           diffMode={diffMode}
           checkpointsEnabled={checkpointsEnabled}
           hasCheckpointBaseline={hasCheckpointBaseline}
+          turnDiffsEnabled={turnDiffsEnabled}
+          hasFocusedAgent={focusedAgentId !== null}
           gitActions={gitActions}
           hasFiles={hasChanges}
           hideWhitespace={instanceState.hideWhitespace}
@@ -1638,6 +1752,7 @@ export function ChangesSurface({
           onSelectBase={handleSelectBase}
           onSelectUncommitted={handleSelectUncommitted}
           onSelectCheckpoint={handleSelectCheckpoint}
+          onSelectTurn={handleSelectTurn}
           onSetBaseline={handleSetBaseline}
           onToggleChangesTab={handleToggleChangesTab}
           onToggleDesktopTree={handleToggleDesktopTree}

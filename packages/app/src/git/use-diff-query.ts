@@ -135,6 +135,7 @@ export function useCheckoutDiffQuery({
     files: payload?.files ?? [],
     payloadError,
     diffTooLarge: payload?.diffTooLarge === true,
+    turnState: payload?.turnState,
     isLoading: payload === null && queryEnabled && isConnected,
     isFetching: false,
     isError: Boolean(payloadError),

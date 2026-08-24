@@ -29,6 +29,7 @@ interface UseWorkingDiffOptions {
   enabled: boolean;
   queryScope?: string;
   modeScope: string;
+  focusedAgentId: string | null;
 }
 
 function readCheckoutGitFacts(
@@ -86,6 +87,7 @@ export function useWorkingDiff({
   enabled,
   queryScope,
   modeScope,
+  focusedAgentId,
 }: UseWorkingDiffOptions) {
   const {
     status,
@@ -96,6 +98,7 @@ export function useWorkingDiff({
   const { isGit, notGit, statusErrorMessage, baseRef, hasUncommittedChanges, currentBranchName } =
     readCheckoutGitFacts(status ?? undefined, isStatusError, statusError);
   const checkpointsEnabled = useHostFeature(serverId, "checkoutCheckpoints");
+  const turnDiffsEnabled = useHostFeature(serverId, "turnDiffs");
 
   const reviewDraftScopeKey = useMemo(
     () =>
@@ -115,7 +118,12 @@ export function useWorkingDiff({
   });
   const captureSelection = useCaptureCompareSelection(modeScopeKey);
   const setCaptureSelection = useCompareModeStore((state) => state.setCaptureSelection);
-  const compareMode = resolveChangesCompareMode(checkpointsEnabled, captureSelection, gitDiffMode);
+  const compareMode = resolveChangesCompareMode({
+    checkpointsEnabled,
+    turnDiffsEnabled,
+    captureSelection,
+    gitDiffMode,
+  });
   const setDiffModeOverride = useSetDiffModeOverride();
   const selectGitDiffMode = useCallback(
     (nextMode: "uncommitted" | "base") => {
@@ -140,12 +148,21 @@ export function useWorkingDiff({
   const selectCheckpoint = useCallback(() => {
     setCaptureSelection(modeScopeKey, { kind: "checkpoint" });
   }, [modeScopeKey, setCaptureSelection]);
+  const selectTurn = useCallback(() => {
+    if (!focusedAgentId) {
+      return;
+    }
+    setCaptureSelection(modeScopeKey, { kind: "turn", agentId: focusedAgentId });
+  }, [focusedAgentId, modeScopeKey, setCaptureSelection]);
 
   const gitCompare = isGitCompareMode(compareMode);
+  const turnSelection =
+    compareMode === "turn" && captureSelection?.kind === "turn" ? captureSelection : null;
   const {
     files,
     payloadError: diffPayloadError,
     diffTooLarge,
+    turnState,
     isLoading: isDiffLoading,
   } = useCheckoutDiffQuery({
     serverId,
@@ -153,6 +170,8 @@ export function useWorkingDiff({
     mode: compareMode,
     baseRef,
     ignoreWhitespace,
+    agentId: turnSelection?.agentId,
+    turnId: turnSelection?.turnId,
     enabled: enabled && isGit,
     queryScope,
   });
@@ -191,9 +210,11 @@ export function useWorkingDiff({
     selectUncommitted,
     selectBase,
     selectCheckpoint,
+    selectTurn,
     files,
     diffPayloadError,
     diffTooLarge,
+    turnState,
     isDiffLoading,
     reviewActions,
     reviewAttachment,
