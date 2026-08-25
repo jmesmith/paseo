@@ -1,60 +1,128 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
-import { ManualBaselineStore, type ManualBaseline } from "./baseline-store.js";
+import { captureWorktree, type WorktreeCapture } from "./capture.js";
+import { baselineCaptureId, ManualBaselineStore, type ManualBaseline } from "./baseline-store.js";
+
+function git(cwd: string, args: string[]): string {
+  return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+}
 
 describe("ManualBaselineStore", () => {
+  let root: string;
+  let repo: string;
   let paseoHome: string;
 
-  beforeEach(async () => {
-    paseoHome = await mkdtemp(join(tmpdir(), "turn-diff-baselines-"));
+  beforeEach(() => {
+    root = realpathSync.native(mkdtempSync(join(tmpdir(), "turn-diff-baselines-")));
+    repo = join(root, "repo");
+    paseoHome = join(root, "paseo-home");
+    mkdirSync(repo);
+    git(repo, ["init", "-b", "main"]);
+    writeFileSync(join(repo, "tracked.txt"), "initial\n");
   });
 
-  afterEach(async () => {
-    await rm(paseoHome, { recursive: true, force: true });
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
   });
 
-  test("replaces the manual baseline for one checkout", async () => {
-    const store = new ManualBaselineStore(paseoHome);
-    const first: ManualBaseline = {
-      gitCommonDir: "/repo/.git",
-      worktreeRoot: "/repo",
-      treeOid: "a".repeat(40),
-      refName: "refs/paseo/srv_test/captures/first",
-      capturedAt: "2026-08-23T01:00:00.000Z",
-    };
-    const second: ManualBaseline = {
-      ...first,
-      treeOid: "b".repeat(40),
-      refName: "refs/paseo/srv_test/captures/second",
-      capturedAt: "2026-08-23T02:00:00.000Z",
-    };
+  async function captureBaseline(id: string, content: string): Promise<WorktreeCapture> {
+    writeFileSync(join(repo, "tracked.txt"), content);
+    const capture = await captureWorktree({
+      cwd: repo,
+      paseoHome,
+      serverId: "srv_test",
+      captureId: baselineCaptureId(id),
+      purpose: "baseline",
+    });
+    expect(capture.status).toBe("captured");
+    if (capture.status !== "captured") throw new Error(capture.error);
+    return capture;
+  }
 
-    expect(await store.replace(first)).toBeNull();
-    expect(await store.replace(second)).toEqual(first);
-    expect(
-      await store.get({ gitCommonDir: first.gitCommonDir, worktreeRoot: first.worktreeRoot }),
-    ).toEqual(second);
+  function baseline(capture: WorktreeCapture, capturedAt: string): ManualBaseline {
+    return {
+      gitCommonDir: capture.gitCommonDir,
+      worktreeRoot: capture.worktreeRoot,
+      treeOid: capture.treeOid,
+      refName: capture.refName,
+      capturedAt,
+    };
+  }
+
+  test("loads a pinned baseline after restart", async () => {
+    const store = new ManualBaselineStore(paseoHome, "srv_test");
+    await store.initialize();
+    const capture = await captureBaseline("first", "first\n");
+    const record = baseline(capture, "2026-08-23T01:00:00.000Z");
+    expect(await store.replace(record)).toBeNull();
+
+    const restarted = new ManualBaselineStore(paseoHome, "srv_test");
+    await restarted.initialize();
+
+    await expect(
+      restarted.get({ gitCommonDir: capture.gitCommonDir, worktreeRoot: capture.worktreeRoot }),
+    ).resolves.toEqual(record);
+    expect(git(repo, ["rev-parse", capture.refName])).toBe(capture.treeOid);
   });
 
-  test("loads the manual baseline after a store restart", async () => {
-    const baseline: ManualBaseline = {
-      gitCommonDir: "/repo/.git",
-      worktreeRoot: "/repo",
-      treeOid: "c".repeat(40),
-      refName: "refs/paseo/srv_test/captures/restart",
-      capturedAt: "2026-08-23T03:00:00.000Z",
-    };
-    await new ManualBaselineStore(paseoHome).replace(baseline);
+  test("prunes a newly pinned ref when replacement did not commit", async () => {
+    const store = new ManualBaselineStore(paseoHome, "srv_test");
+    await store.initialize();
+    const oldCapture = await captureBaseline("old", "old\n");
+    const oldBaseline = baseline(oldCapture, "2026-08-23T01:00:00.000Z");
+    await store.replace(oldBaseline);
+    const uncommittedCapture = await captureBaseline("new", "new\n");
 
-    const restartedStore = new ManualBaselineStore(paseoHome);
+    const restarted = new ManualBaselineStore(paseoHome, "srv_test");
+    await restarted.initialize();
 
-    expect(
-      await restartedStore.get({
-        gitCommonDir: baseline.gitCommonDir,
-        worktreeRoot: baseline.worktreeRoot,
+    await expect(
+      restarted.get({
+        gitCommonDir: oldCapture.gitCommonDir,
+        worktreeRoot: oldCapture.worktreeRoot,
       }),
-    ).toEqual(baseline);
+    ).resolves.toEqual(oldBaseline);
+    expect(git(repo, ["rev-parse", oldCapture.refName])).toBe(oldCapture.treeOid);
+    expect(git(repo, ["for-each-ref", "--format=%(refname)", uncommittedCapture.refName])).toBe("");
+  });
+
+  test("prunes the old ref when replacement committed before release", async () => {
+    const store = new ManualBaselineStore(paseoHome, "srv_test");
+    await store.initialize();
+    const oldCapture = await captureBaseline("old", "old\n");
+    await store.replace(baseline(oldCapture, "2026-08-23T01:00:00.000Z"));
+    const newCapture = await captureBaseline("new", "new\n");
+    const newBaseline = baseline(newCapture, "2026-08-23T02:00:00.000Z");
+    await store.replace(newBaseline);
+
+    const restarted = new ManualBaselineStore(paseoHome, "srv_test");
+    await restarted.initialize();
+
+    await expect(
+      restarted.get({
+        gitCommonDir: newCapture.gitCommonDir,
+        worktreeRoot: newCapture.worktreeRoot,
+      }),
+    ).resolves.toEqual(newBaseline);
+    expect(git(repo, ["rev-parse", newCapture.refName])).toBe(newCapture.treeOid);
+    expect(git(repo, ["for-each-ref", "--format=%(refname)", oldCapture.refName])).toBe("");
+  });
+
+  test("removes a baseline record whose pinned ref is missing", async () => {
+    const store = new ManualBaselineStore(paseoHome, "srv_test");
+    await store.initialize();
+    const capture = await captureBaseline("missing", "missing\n");
+    await store.replace(baseline(capture, "2026-08-23T01:00:00.000Z"));
+    git(repo, ["update-ref", "-d", capture.refName]);
+
+    const restarted = new ManualBaselineStore(paseoHome, "srv_test");
+    await restarted.initialize();
+
+    await expect(
+      restarted.get({ gitCommonDir: capture.gitCommonDir, worktreeRoot: capture.worktreeRoot }),
+    ).resolves.toBeNull();
   });
 });

@@ -35,7 +35,11 @@ import type {
   WorkspaceGitSnapshotOptions,
 } from "../../workspace-git-service.js";
 import { assertSafeGitRef } from "../../worktree-session.js";
-import { ManualBaselineStore, type ManualBaseline } from "../../turn-diff/baseline-store.js";
+import {
+  baselineCaptureId,
+  ManualBaselineStore,
+  type ManualBaseline,
+} from "../../turn-diff/baseline-store.js";
 import {
   captureWorktree,
   releaseWorktreeCapture,
@@ -320,7 +324,7 @@ export class CheckoutSession {
         cwd: resolvedCwd,
         paseoHome: this.paseoHome,
         serverId: this.serverId,
-        captureId: randomUUID(),
+        captureId: baselineCaptureId(randomUUID()),
         purpose: "baseline",
       });
       if (capture.status === "failed") {

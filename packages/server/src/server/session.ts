@@ -257,9 +257,10 @@ function resolveWorkspaceSetupRuntime(
 
 function resolveManualBaselineStore(
   paseoHome: string,
+  serverId: string | undefined,
   store: ManualBaselineStore | undefined,
 ): ManualBaselineStore {
-  return store ?? new ManualBaselineStore(paseoHome);
+  return store ?? new ManualBaselineStore(paseoHome, serverId);
 }
 import { WorktreeRequestError, toWorktreeWireError } from "./worktree-errors.js";
 import { parseGitRemoteLocation } from "@getpaseo/protocol/git-remote";
@@ -887,7 +888,7 @@ export class Session {
       workspaceGitService: this.workspaceGitService,
       github: this.github,
       checkoutDiffManager,
-      baselineStore: resolveManualBaselineStore(this.paseoHome, baselineStore),
+      baselineStore: resolveManualBaselineStore(this.paseoHome, serverId, baselineStore),
       turnDiffs: {
         resolveTurn: (agentId, turnRecordId) =>
           this.agentManager.resolveTurnDiff(agentId, turnRecordId),

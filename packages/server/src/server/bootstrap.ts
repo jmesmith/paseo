@@ -148,6 +148,7 @@ import {
 import { CheckoutDiffManager } from "./checkout-diff-manager.js";
 import { TurnDiffService } from "./turn-diff/turn-diff-service.js";
 import { TurnDiffStore } from "./turn-diff/turn-diff-store.js";
+import { ManualBaselineStore } from "./turn-diff/baseline-store.js";
 import { ScheduleService } from "./schedule/service.js";
 import { DaemonConfigStore, type MutableDaemonConfig } from "./daemon-config-store.js";
 import { createOrchestrationSkills } from "./orchestration-skills/index.js";
@@ -918,6 +919,9 @@ export async function createPaseoDaemon(
   const turnDiffStore = new TurnDiffStore({ paseoHome: config.paseoHome, serverId });
   await turnDiffStore.initialize();
   logger.info({ elapsed: elapsed() }, "Turn diff store initialized");
+  const baselineStore = new ManualBaselineStore(config.paseoHome, serverId);
+  await baselineStore.initialize();
+  logger.info({ elapsed: elapsed() }, "Turn diff baseline store initialized");
   const turnDiffService = new TurnDiffService({
     paseoHome: config.paseoHome,
     serverId,
@@ -1667,6 +1671,7 @@ export async function createPaseoDaemon(
               pluginRuntime,
               orchestrationSkills,
               workspaceLabelService,
+              baselineStore,
             );
             pluginRuntime.bindPaseoSessionHost(wsServer);
             await pluginRuntime.start();
