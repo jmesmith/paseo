@@ -14,8 +14,8 @@ import type {
   AgentStreamEvent,
 } from "../agent/agent-sdk-types.js";
 import { TurnDiffService, type TurnDiffTerminalOutcome } from "./lifecycle.js";
-import { TurnDiffStore } from "./store.js";
-import { captureWorktree } from "./capture.js";
+import { TURN_DIFF_RETENTION_MS, TurnDiffStore } from "./store.js";
+import { buildPaseoCaptureRefName, captureWorktree, resolveWorktreeIdentity } from "./capture.js";
 
 function git(cwd: string, args: string[]): string {
   return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
@@ -192,9 +192,14 @@ describe("turn diff AgentManager integration", () => {
     options?: {
       captureTimeoutMs?: number;
       captureWorktree?: typeof captureWorktree;
+      now?: () => Date;
     },
   ) {
-    const store = new TurnDiffStore({ paseoHome, serverId: "srv_test" });
+    const store = new TurnDiffStore({
+      paseoHome,
+      serverId: "srv_test",
+      ...(options?.now ? { now: options.now } : {}),
+    });
     await store.initialize();
     const service = new TurnDiffService({
       paseoHome,
@@ -205,6 +210,7 @@ describe("turn diff AgentManager integration", () => {
         ? {}
         : { captureTimeoutMs: options.captureTimeoutMs }),
       ...(options?.captureWorktree ? { captureWorktree: options.captureWorktree } : {}),
+      ...(options?.now ? { now: options.now } : {}),
       logger: createTestLogger(),
     });
     const manager = new AgentManager({
@@ -215,7 +221,7 @@ describe("turn diff AgentManager integration", () => {
     const agent = await manager.createAgent({ provider: "codex", cwd: repo }, undefined, {
       workspaceId: undefined,
     });
-    return { manager, service, agent };
+    return { manager, service, store, agent };
   }
 
   async function runAndFinish(input: {
@@ -410,6 +416,65 @@ describe("turn diff AgentManager integration", () => {
         captureFailureReason: "timeout_queued",
       },
     });
+  });
+
+  test("settles an identity-resolved queued start timeout without capturing an end tree", async () => {
+    let nowMs = Date.parse("2026-01-01T00:00:00.000Z");
+    let endCaptureCalls = 0;
+    const captureAdapter: typeof captureWorktree = async (input) => {
+      if (input.purpose !== "start") {
+        endCaptureCalls += 1;
+        return captureWorktree(input);
+      }
+      const identity = await resolveWorktreeIdentity(input.cwd);
+      await input.onPhase?.({
+        phase: "identity_resolved",
+        refName: buildPaseoCaptureRefName(input.serverId, input.captureId),
+        treeOid: null,
+        ...identity,
+      });
+      return {
+        status: "failed",
+        reason: "timeout_queued",
+        error: "Turn diff capture timed out while queued",
+        captureStartedAt: nowMs,
+        captureCompletedAt: nowMs,
+      };
+    };
+    const session = new EditingSession(() => {
+      writeFileSync(join(repo, "prompt-ran.txt"), "yes\n");
+    });
+    const { manager, service, agent } = await createHarness(session, {
+      captureWorktree: captureAdapter,
+      now: () => new Date(nowMs),
+    });
+
+    await runAndFinish({ manager, agentId: agent.id, session, prompt: "keep going" });
+
+    const identity = await resolveWorktreeIdentity(repo);
+    expect(endCaptureCalls).toBe(0);
+    expect(await service.resolveTurn(agent.id)).toMatchObject({
+      kind: "unavailable",
+      record: {
+        gitCommonDir: identity.gitCommonDir,
+        worktreeRoot: identity.worktreeRoot,
+        outcome: "captureFailed",
+        completedAt: "2026-01-01T00:00:00.000Z",
+        startTree: null,
+        endTree: null,
+        captureFailureReason: "timeout_queued",
+      },
+    });
+    expect(git(repo, ["for-each-ref", "--format=%(refname)", "refs/paseo/srv_test"])).toBe("");
+
+    nowMs += TURN_DIFF_RETENTION_MS + 1;
+    const restartedStore = new TurnDiffStore({
+      paseoHome,
+      serverId: "srv_test",
+      now: () => new Date(nowMs),
+    });
+    await restartedStore.initialize();
+    expect(await restartedStore.listForAgent(agent.id)).toEqual([]);
   });
 
   test("abandons an active turn when its agent runtime closes", async () => {

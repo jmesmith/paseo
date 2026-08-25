@@ -1,6 +1,11 @@
 import { randomUUID } from "node:crypto";
 import type pino from "pino";
-import { captureWorktree, releaseWorktreeCapture, type WorktreeCapture } from "./capture.js";
+import {
+  captureWorktree,
+  releaseWorktreeCapture,
+  type WorktreeCapture,
+  type WorktreeIdentity,
+} from "./capture.js";
 import { TurnDiffStore, turnCaptureId, type TurnDiffRecord } from "./store.js";
 
 export interface TurnDiffRefreshTarget {
@@ -71,6 +76,7 @@ export class TurnDiffService {
   async prepareTurn(agentId: string, cwd: string): Promise<PreparedTurnDiff | null> {
     const turnRecordId = this.idFactory();
     const startedAt = this.now().toISOString();
+    let captureIdentity: WorktreeIdentity | null = null;
     const capture = await this.capture({
       cwd,
       paseoHome: this.paseoHome,
@@ -78,17 +84,23 @@ export class TurnDiffService {
       captureId: turnCaptureId(agentId, turnRecordId, "start"),
       purpose: "start",
       ...(this.captureTimeoutMs === undefined ? {} : { timeoutMs: this.captureTimeoutMs }),
+      onPhase: async (phase) => {
+        captureIdentity = {
+          worktreeRoot: phase.worktreeRoot,
+          gitCommonDir: phase.gitCommonDir,
+        };
+      },
     });
     try {
       if (capture.status === "captured") {
         await this.store.createCapturedTurn({ turnRecordId, agentId, startedAt, capture });
       } else {
+        const failedIdentity = captureIdentity ?? { worktreeRoot: cwd, gitCommonDir: cwd };
         await this.store.createCaptureFailed({
           turnRecordId,
           agentId,
           startedAt,
-          worktreeRoot: cwd,
-          gitCommonDir: cwd,
+          ...failedIdentity,
           reason: capture.reason,
         });
         this.logger.warn(
@@ -218,6 +230,17 @@ export class TurnDiffService {
   ): Promise<void> {
     let endCapture: WorktreeCapture | null = null;
     try {
+      const completedAt = this.now().toISOString();
+      const record = await this.store.get(active.turnRecordId);
+      if (record?.startTree === null) {
+        await this.store.finishTurn({
+          turnRecordId: active.turnRecordId,
+          completedAt,
+          outcome,
+          endCapture: null,
+        });
+        return;
+      }
       const capture = await this.capture({
         cwd: active.cwd,
         paseoHome: this.paseoHome,
@@ -230,14 +253,14 @@ export class TurnDiffService {
         endCapture = capture;
         await this.store.finishTurn({
           turnRecordId: active.turnRecordId,
-          completedAt: this.now().toISOString(),
+          completedAt,
           outcome,
           endCapture,
         });
       } else {
         await this.store.finishTurn({
           turnRecordId: active.turnRecordId,
-          completedAt: this.now().toISOString(),
+          completedAt,
           outcome,
           endCapture: null,
           captureFailureReason: capture.reason,
