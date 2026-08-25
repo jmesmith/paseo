@@ -19,6 +19,7 @@ import {
   type GitCommandResult,
 } from "../../utils/run-git-command.js";
 import {
+  buildPaseoCaptureRefName,
   captureWorktree,
   captureWorktreeNow,
   getCaptureIndexPath,
@@ -476,5 +477,34 @@ describe("turn diff capture", () => {
       "refs/paseo/srv_test/start",
       "write-tree",
     ]);
+  });
+
+  test("rejects invalid server ids where capture refs are constructed", async () => {
+    for (const serverId of [
+      "bad.lock",
+      "bad..id",
+      "bad id",
+      "bad/control",
+      "bad\u0001control",
+      ".hidden",
+      "trailing.",
+      "@",
+    ]) {
+      expect(() => buildPaseoCaptureRefName(serverId, "turns/agent/turn/start")).toThrow(
+        "Invalid Git ref component",
+      );
+      await expect(
+        captureWorktree({
+          cwd: repo,
+          paseoHome,
+          serverId,
+          captureId: "capture",
+          runtime: TEST_RUNTIME,
+        }),
+      ).resolves.toMatchObject({ status: "failed", reason: "git_error" });
+    }
+    expect(buildPaseoCaptureRefName("srv_valid-1", "turns/agent/turn/start")).toBe(
+      "refs/paseo/srv_valid-1/turns/agent/turn/start",
+    );
   });
 });

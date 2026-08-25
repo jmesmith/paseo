@@ -337,8 +337,42 @@ function enqueueCapture<T>(input: {
   });
 }
 
+export function assertValidGitRefComponent(component: string): void {
+  const containsForbiddenCharacter = Array.from(component).some((character) => {
+    const code = character.charCodeAt(0);
+    return (
+      code < 0x20 ||
+      code === 0x7f ||
+      character === " " ||
+      character === "~" ||
+      character === "^" ||
+      character === ":" ||
+      character === "?" ||
+      character === "*" ||
+      character === "[" ||
+      character === "\\" ||
+      character === "/"
+    );
+  });
+  if (
+    component.length === 0 ||
+    component === "@" ||
+    component.startsWith(".") ||
+    component.endsWith(".") ||
+    component.endsWith(".lock") ||
+    component.includes("..") ||
+    component.includes("@{") ||
+    containsForbiddenCharacter
+  ) {
+    throw new Error(`Invalid Git ref component: ${JSON.stringify(component)}`);
+  }
+}
+
 export function buildPaseoCaptureRefName(serverId: string, captureId: string): string {
-  return `refs/paseo/${serverId}/${captureId}`;
+  assertValidGitRefComponent(serverId);
+  const captureComponents = captureId.split("/");
+  for (const component of captureComponents) assertValidGitRefComponent(component);
+  return `refs/paseo/${serverId}/${captureComponents.join("/")}`;
 }
 
 async function resolveWorktreeIdentityBeforeDeadline(input: {
