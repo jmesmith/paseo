@@ -1575,7 +1575,7 @@ test("Changes disables Latest turn when no agent tab is focused", async ({ page 
   await expect(turnItem).toContainText("Focus an agent tab to see its latest turn.");
 });
 
-test("Changes selects Latest turn for the sole main-pane agent", async ({ page }) => {
+test("Changes selects Latest turn for the active main-pane agent", async ({ page }) => {
   await openAgentChangesSurface(page);
 
   const panel = page.getByTestId("working-diff-panel").filter({ visible: true });
@@ -1892,6 +1892,11 @@ async function openAgentChangesSurface(page: Page): Promise<void> {
   await openAgentRoute(page, agent);
   await waitForWorkspaceTabsVisible(page);
   await openChangesPanel(page);
+  await page
+    .getByTestId(`workspace-tab-agent_${agent.agentId}`)
+    .filter({ visible: true })
+    .first()
+    .click();
 }
 
 async function selectLatestTurn(page: Page): Promise<void> {

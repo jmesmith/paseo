@@ -264,7 +264,7 @@ describe("workspace-layout-store helpers", () => {
     expect(getFocusedAgentId({ root, focusedPaneId: "main" }, "explorer")).toBe("agent-a");
   });
 
-  it("uses the sole main-pane agent while Changes is focused in the side panel", () => {
+  it("does not use a background agent while Changes is focused in the side panel", () => {
     const root: SplitNode = {
       kind: "group",
       group: {
@@ -286,7 +286,21 @@ describe("workspace-layout-store helpers", () => {
       },
     };
 
-    expect(getFocusedAgentId({ root, focusedPaneId: "explorer" }, "explorer")).toBe("agent-a");
+    expect(getFocusedAgentId({ root, focusedPaneId: "explorer" }, "explorer")).toBeNull();
+  });
+
+  it("does not use a sole background agent when a browser tab is focused", () => {
+    const root = createPane({
+      id: "main",
+      tabIds: ["browser-a", "agent-a"],
+      focusedTabId: "browser-a",
+      targetsByTabId: {
+        "browser-a": { kind: "browser", browserId: "browser-a" },
+        "agent-a": { kind: "agent", agentId: "agent-a" },
+      },
+    });
+
+    expect(getFocusedAgentId({ root, focusedPaneId: "main" }, "explorer")).toBeNull();
   });
 
   it("returns null when Changes is focused and two main panes contain agents", () => {
