@@ -5,6 +5,7 @@ import {
   type DaemonClientTrace,
   type DaemonTransport,
   type Logger,
+  UnsupportedDaemonFeatureError,
 } from "./daemon-client";
 import { CLIENT_CAPS } from "@getpaseo/protocol/client-capabilities";
 import { BROWSER_AUTOMATION_COMMAND_NAMES } from "@getpaseo/protocol/browser-automation/rpc-schemas";
@@ -176,6 +177,34 @@ function respondToScheduleRequest(
 }
 
 const clients: DaemonClient[] = [];
+
+interface GatedTurnDiffRpcCase {
+  name: string;
+  feature: "checkoutCheckpoints" | "turnDiffHistory";
+  error: string;
+  call: (client: DaemonClient) => Promise<unknown>;
+}
+
+const gatedTurnDiffRpcCases: GatedTurnDiffRpcCase[] = [
+  {
+    name: "listAgentTurns",
+    feature: "turnDiffHistory",
+    error: "Update the host to view agent turn history.",
+    call: (client) => client.listAgentTurns("agent-1", { requestId: "req-turns-gated" }),
+  },
+  {
+    name: "createCheckoutCheckpoint",
+    feature: "checkoutCheckpoints",
+    error: "Update the host to use Baselines.",
+    call: (client) => client.createCheckoutCheckpoint("/tmp/project", "req-create-gated"),
+  },
+  {
+    name: "clearCheckoutCheckpoint",
+    feature: "checkoutCheckpoints",
+    error: "Update the host to use Baselines.",
+    call: (client) => client.clearCheckoutCheckpoint("/tmp/project", "req-clear-gated"),
+  },
+];
 
 async function expectCaptureSubscriptionDroppedOnDowngrade(
   compare: Parameters<DaemonClient["subscribeCheckoutDiff"]>[1],
@@ -1309,7 +1338,7 @@ test("lists captured turns for an agent", async () => {
   clients.push(client);
 
   const connectPromise = client.connect();
-  mock.triggerOpen();
+  mock.triggerOpen({ features: { turnDiffHistory: true } });
   await connectPromise;
 
   const responsePromise = client.listAgentTurns("agent-1", { requestId: "req-turns-1" });
@@ -1347,6 +1376,58 @@ test("lists captured turns for an agent", async () => {
     turns: [{ turnRecordId: "turn-record-1", hasDiff: true }],
   });
 });
+
+test.each(gatedTurnDiffRpcCases)(
+  "$name rejects a connected host without $feature before sending",
+  async ({ feature, error, call }) => {
+    const mock = createMockTransport();
+    const client = new DaemonClient({
+      url: "ws://test",
+      clientId: "clsk_unit_test",
+      reconnect: { enabled: false },
+      transportFactory: () => mock.transport,
+    });
+    clients.push(client);
+
+    const connectPromise = client.connect();
+    mock.triggerOpen({ features: {} });
+    await connectPromise;
+
+    await expect(call(client)).rejects.toMatchObject({
+      name: UnsupportedDaemonFeatureError.name,
+      feature,
+      message: error,
+    });
+    expect(mock.sent).toEqual([]);
+  },
+);
+
+test.each(gatedTurnDiffRpcCases)(
+  "$name rejects a queued request after a downgraded hello without $feature",
+  async ({ feature, error, call }) => {
+    const mock = createMockTransport();
+    const client = new DaemonClient({
+      url: "ws://test",
+      clientId: "clsk_unit_test",
+      reconnect: { enabled: false },
+      transportFactory: () => mock.transport,
+    });
+    clients.push(client);
+
+    const connectPromise = client.connect();
+    const requestPromise = call(client);
+    const rejection = expect(requestPromise).rejects.toMatchObject({
+      name: UnsupportedDaemonFeatureError.name,
+      feature,
+      message: error,
+    });
+
+    mock.triggerOpen({ features: {} });
+    await connectPromise;
+    await rejection;
+    expect(mock.sent).toEqual([]);
+  },
+);
 
 test("honors explicit fetchAgents timeout below the session RPC default", async () => {
   useHeartbeatClock();
