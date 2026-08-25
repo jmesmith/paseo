@@ -1542,6 +1542,34 @@ test("Changes retries a failed set baseline from the in-panel error", async ({ p
   ).toContainText("Since baseline");
 });
 
+test("Changes dismisses a failed set baseline", async ({ page }) => {
+  const workspace = await createWorkspaceWithCommittedDiff();
+  await failNextCheckpointCreateRequest(page);
+  await openWorkspaceChangesSurface(page, workspace);
+
+  await setChangesBaseline(page);
+  await page.keyboard.press("Escape");
+  const retryError = page.getByTestId("changes-retry-error");
+  await expect(retryError).toContainText("Couldn't set baseline.");
+  await retryError.getByRole("button", { name: "Dismiss" }).click();
+  await expect(retryError).toHaveCount(0);
+});
+
+test("Changes clears a set-baseline failure when the compare mode changes", async ({ page }) => {
+  const workspace = await createWorkspaceWithCommittedDiff();
+  await failNextCheckpointCreateRequest(page);
+  await openWorkspaceChangesSurface(page, workspace);
+
+  await setChangesBaseline(page);
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("changes-retry-error")).toContainText("Couldn't set baseline.");
+
+  const panel = page.getByTestId("working-diff-panel").filter({ visible: true });
+  await panel.getByTestId("changes-diff-status-trigger").click();
+  await page.getByTestId("changes-diff-mode-uncommitted").click();
+  await expect(page.getByTestId("changes-retry-error")).toHaveCount(0);
+});
+
 test("Changes shows No changes since baseline when the checkpoint matches HEAD", async ({
   page,
 }) => {

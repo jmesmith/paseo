@@ -1,4 +1,4 @@
-import { useState, useCallback, useMemo, type ReactElement } from "react";
+import { useState, useCallback, useEffect, useMemo, useRef, type ReactElement } from "react";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 import { TreeRail } from "@/components/tree-rail";
@@ -284,10 +284,12 @@ function resolveChangesFilePress(
 function useSetBaselineAction({
   serverId,
   cwd,
+  diffMode,
   onBaselineSet,
 }: {
   serverId: string;
   cwd: string;
+  diffMode: ChangesCompareMode;
   onBaselineSet: () => void;
 }) {
   const { t } = useTranslation();
@@ -296,24 +298,46 @@ function useSetBaselineAction({
     useCheckoutGitActionsStore((s) =>
       s.getStatus({ serverId, cwd, actionId: "set-checkpoint" }),
     ) === "pending";
-  const [actionError, setActionError] = useState<string | null>(null);
+  const actionContextKey = `${serverId}\u0000${cwd}\u0000${diffMode}`;
+  const currentActionContextKey = useRef(actionContextKey);
+  const [actionError, setActionError] = useState<{
+    contextKey: string;
+    message: string;
+  } | null>(null);
+  useEffect(() => {
+    currentActionContextKey.current = actionContextKey;
+    setActionError(null);
+  }, [actionContextKey]);
+  const dismissActionError = useCallback(() => {
+    setActionError(null);
+  }, []);
   const setBaseline = useCallback(() => {
     if (isSettingCheckpoint) {
       return;
     }
+    const startedInContext = actionContextKey;
     setActionError(null);
     void (async () => {
       try {
         await runSetCheckpoint({ serverId, cwd });
         onBaselineSet();
       } catch (error) {
-        setActionError(
-          error instanceof Error ? error.message : t("workspace.git.diff.failedSetBaseline"),
-        );
+        if (currentActionContextKey.current === startedInContext) {
+          setActionError({
+            contextKey: startedInContext,
+            message:
+              error instanceof Error ? error.message : t("workspace.git.diff.failedSetBaseline"),
+          });
+        }
       }
     })();
-  }, [cwd, isSettingCheckpoint, onBaselineSet, runSetCheckpoint, serverId, t]);
-  return { isSettingCheckpoint, actionError, setBaseline };
+  }, [actionContextKey, cwd, isSettingCheckpoint, onBaselineSet, runSetCheckpoint, serverId, t]);
+  return {
+    isSettingCheckpoint,
+    actionError: actionError?.contextKey === actionContextKey ? actionError.message : null,
+    dismissActionError,
+    setBaseline,
+  };
 }
 
 function resolveGitDiffErrorMessage(
@@ -333,9 +357,14 @@ function computeCaptureRetryError(input: {
   turnState: string | undefined;
   unavailableMessage: string;
   onRetry: () => void;
-}): { message: string; onRetry: () => void } | null {
+  onDismissActionError: () => void;
+}): { message: string; onRetry: () => void; onDismiss?: () => void } | null {
   if (input.actionError) {
-    return { message: input.actionError, onRetry: input.onRetry };
+    return {
+      message: input.actionError,
+      onRetry: input.onRetry,
+      onDismiss: input.onDismissActionError,
+    };
   }
   if (isGitCompareMode(input.diffMode) || !input.diffPayloadError) {
     return null;
@@ -817,7 +846,7 @@ interface DiffBodyContentProps {
   hasChanges: boolean;
   emptyMessage: string;
   emptyAction: ChangesEmptyAction | null;
-  retryError: { message: string; onRetry: () => void } | null;
+  retryError: { message: string; onRetry: () => void; onDismiss?: () => void } | null;
   children: ReactElement;
   checkingRepositoryLabel: string;
   notRepositoryLabel: string;
@@ -876,6 +905,7 @@ function DiffBodyContent({
         testID="changes-retry-error"
         message={retryError.message}
         onRetry={retryError.onRetry}
+        onDismiss={retryError.onDismiss}
       />
     );
   }
@@ -1434,8 +1464,14 @@ export function ChangesSurface({
   const {
     isSettingCheckpoint,
     actionError: checkpointActionError,
+    dismissActionError: dismissCheckpointActionError,
     setBaseline: handleSetBaseline,
-  } = useSetBaselineAction({ serverId, cwd, onBaselineSet: handleSelectCheckpoint });
+  } = useSetBaselineAction({
+    serverId,
+    cwd,
+    diffMode,
+    onBaselineSet: handleSelectCheckpoint,
+  });
   const handleRetryError = useCallback(() => {
     if (checkpointActionError) {
       handleSetBaseline();
@@ -1629,8 +1665,17 @@ export function ChangesSurface({
         turnState,
         unavailableMessage: t("workspace.git.diff.turnDiffUnavailable"),
         onRetry: handleRetryError,
+        onDismissActionError: dismissCheckpointActionError,
       }),
-    [checkpointActionError, diffMode, diffPayloadError, handleRetryError, t, turnState],
+    [
+      checkpointActionError,
+      diffMode,
+      diffPayloadError,
+      dismissCheckpointActionError,
+      handleRetryError,
+      t,
+      turnState,
+    ],
   );
   const prErrorMessage = computePrErrorMessage(githubFeaturesEnabled, prPayloadError);
   const baseRefLabel = useMemo(
