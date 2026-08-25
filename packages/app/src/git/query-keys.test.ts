@@ -170,7 +170,33 @@ describe("checkout query keys", () => {
       checkoutDiffQueryKey(serverId, cwd, "uncommitted"),
     );
     expect(checkoutDiffQueryKey(serverId, cwd, "checkpoint")).toEqual(
-      checkoutDiffQueryKey(serverId, cwd, "checkpoint", undefined, false, "", ""),
+      checkoutDiffQueryKey(serverId, cwd, "checkpoint", undefined, false, "", "", ""),
+    );
+  });
+
+  it("identifies checkpoint diffs by baseline tree", () => {
+    expect(
+      checkoutDiffQueryKey(
+        serverId,
+        cwd,
+        "checkpoint",
+        undefined,
+        false,
+        undefined,
+        undefined,
+        "baseline-a",
+      ),
+    ).not.toEqual(
+      checkoutDiffQueryKey(
+        serverId,
+        cwd,
+        "checkpoint",
+        undefined,
+        false,
+        undefined,
+        undefined,
+        "baseline-b",
+      ),
     );
   });
 

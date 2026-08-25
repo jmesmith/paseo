@@ -61,6 +61,7 @@ import {
   type TurnPresentation,
   type TurnLivenessTransition,
 } from "@/timeline/turn-liveness";
+import { resetUnsupportedCaptureSelections } from "@/review/store";
 
 export interface AgentRuntimeInfo {
   provider: AgentProvider;
@@ -909,6 +910,14 @@ export const useSessionStore = create<SessionStore>()(
       },
 
       updateSessionServerInfo: (serverId, info) => {
+        if (!get().sessions[serverId]) {
+          return;
+        }
+        resetUnsupportedCaptureSelections({
+          serverId,
+          checkpointsAvailable: info.features?.checkoutCheckpoints === true,
+          turnDiffsAvailable: info.features?.turnDiffs === true,
+        });
         set((prev) => {
           const session = prev.sessions[serverId];
           if (!session) {

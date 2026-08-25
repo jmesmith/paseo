@@ -12,7 +12,8 @@ import {
   type DiffModeOverride,
   expireStaleDiffModeOverridesInState,
   normalizePersistedState,
-  resetUnsupportedCaptureSelectionInState,
+  resetCheckpointSelectionsInState,
+  resetUnsupportedCaptureSelectionsInState,
   resolveCompareSelection,
   type ReviewDraftComment,
   type ReviewDraftMode,
@@ -76,14 +77,6 @@ export type ReviewDraftCommentInput = Omit<ReviewDraftComment, "id" | "createdAt
 
 interface ReviewDraftStoreActions {
   setDiffModeOverride: (input: { scopeKey: string; override: DiffModeOverride }) => void;
-  resetUnsupportedCaptureSelection: (input: {
-    scopeKey: string;
-    serverId: string;
-    cwd: string;
-    hasUncommittedChanges: boolean;
-    checkpointsAvailable: boolean | null;
-    turnDiffsAvailable: boolean | null;
-  }) => void;
   addComment: (input: { key: string; comment: ReviewDraftCommentInput }) => ReviewDraftComment;
   updateComment: (input: {
     key: string;
@@ -170,9 +163,6 @@ export const useReviewDraftStore = create<ReviewDraftStore>()(
       diffModeOverrides: {},
       setDiffModeOverride: (input) => {
         set((state) => setDiffModeOverrideInState(state, input));
-      },
-      resetUnsupportedCaptureSelection: (input) => {
-        set((state) => resetUnsupportedCaptureSelectionInState(state, input));
       },
       addComment: ({ key, comment }) => {
         const nextComment = createDraftComment(comment);
@@ -316,10 +306,6 @@ export function useSetDiffModeOverride(): ReviewDraftStoreActions["setDiffModeOv
   return useReviewDraftStore((state) => state.setDiffModeOverride);
 }
 
-export function useResetUnsupportedCaptureSelection(): ReviewDraftStoreActions["resetUnsupportedCaptureSelection"] {
-  return useReviewDraftStore((state) => state.resetUnsupportedCaptureSelection);
-}
-
 // Non-React entry point: called from the checkout-status data boundary, where dirty-state
 // changes enter the app regardless of which screens are mounted.
 export function expireStaleDiffModeOverrides(input: {
@@ -328,6 +314,26 @@ export function expireStaleDiffModeOverrides(input: {
   isDirty: boolean;
 }): void {
   useReviewDraftStore.setState((state) => expireStaleDiffModeOverridesInState(state, input));
+}
+
+export function resetCheckpointSelections(input: { serverId: string; cwd: string }): void {
+  const state = useReviewDraftStore.getState();
+  const next = resetCheckpointSelectionsInState(state, input);
+  if (next !== state) {
+    useReviewDraftStore.setState(next);
+  }
+}
+
+export function resetUnsupportedCaptureSelections(input: {
+  serverId: string;
+  checkpointsAvailable: boolean;
+  turnDiffsAvailable: boolean;
+}): void {
+  const state = useReviewDraftStore.getState();
+  const next = resetUnsupportedCaptureSelectionsInState(state, input);
+  if (next !== state) {
+    useReviewDraftStore.setState(next);
+  }
 }
 
 export function useClearReviewDraft(): ReviewDraftStoreActions["clearReview"] {

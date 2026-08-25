@@ -3705,6 +3705,44 @@ test("rejects unsupported checkpoint subscriptions before sending", async () => 
   expect(mock.sent).toEqual([]);
 });
 
+test("uses checkpoint tree identity locally without sending it to the daemon", async () => {
+  const mock = createMockTransport();
+  const client = new DaemonClient({
+    url: "ws://test",
+    clientId: "clsk_unit_test",
+    reconnect: { enabled: false },
+    transportFactory: () => mock.transport,
+  });
+  clients.push(client);
+
+  const connectPromise = client.connect();
+  mock.triggerOpen({ features: { checkoutCheckpoints: true } });
+  await connectPromise;
+
+  const responsePromise = client.subscribeCheckoutDiff(
+    "/tmp/project",
+    { mode: "checkpoint", treeOid: "baseline-a" },
+    { subscriptionId: "checkpoint-tree" },
+  );
+  const request = parseSentFrame(mock.sent[0]);
+  expect(request.compare).toEqual({ mode: "checkpoint" });
+
+  mock.triggerMessage(
+    wrapSessionMessage({
+      type: "subscribe_checkout_diff_response",
+      payload: {
+        subscriptionId: "checkpoint-tree",
+        cwd: "/tmp/project",
+        files: [],
+        error: null,
+        requestId: request.requestId,
+      },
+    }),
+  );
+
+  await expect(responsePromise).resolves.toMatchObject({ cwd: "/tmp/project", files: [] });
+});
+
 test("getCheckoutDiff uses one-shot subscription protocol", async () => {
   const logger = createMockLogger();
   const mock = createMockTransport();

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  buildCheckoutDiffCompare,
   deriveGitCompareSelection,
   isGitCompareMode,
   isGitCompareSelection,
@@ -70,5 +71,31 @@ describe("compare selections", () => {
         derivedGitSelection: { kind: "uncommitted" },
       }),
     ).toEqual({ kind: "turn", agentId: "agent-1" });
+  });
+
+  it("binds a checkpoint compare to the current baseline tree", () => {
+    const first = buildCheckoutDiffCompare({
+      selection: { kind: "checkpoint" },
+      baseRef: undefined,
+      checkpointTreeOid: "baseline-a",
+      ignoreWhitespace: true,
+    });
+    const replacement = buildCheckoutDiffCompare({
+      selection: { kind: "checkpoint" },
+      baseRef: undefined,
+      checkpointTreeOid: "baseline-b",
+      ignoreWhitespace: true,
+    });
+
+    expect(first).toEqual({
+      mode: "checkpoint",
+      treeOid: "baseline-a",
+      ignoreWhitespace: true,
+    });
+    expect(replacement).toEqual({
+      mode: "checkpoint",
+      treeOid: "baseline-b",
+      ignoreWhitespace: true,
+    });
   });
 });

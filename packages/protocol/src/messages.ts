@@ -2056,6 +2056,7 @@ export const CheckoutDiffCompareSchema = z.discriminatedUnion("mode", [
   }),
   z.object({
     mode: z.literal("checkpoint"),
+    treeOid: z.string().optional(),
     ignoreWhitespace: z.boolean().optional(),
   }),
   z.object({

@@ -16,7 +16,8 @@ import {
   type DiffModeOverride,
   expireStaleDiffModeOverridesInState,
   normalizePersistedState,
-  resetUnsupportedCaptureSelectionInState,
+  resetCheckpointSelectionsInState,
+  resetUnsupportedCaptureSelectionsInState,
   resolveCompareSelection,
   type ReviewDraftComment,
   type ReviewDraftStoreState,
@@ -429,32 +430,72 @@ describe("diff mode override", () => {
     });
   });
 
-  it("resets a capture selection when its feature disappears", () => {
-    const scopeKey = "compare-selection:scope";
-    const state = setDiffModeOverrideInState(emptyState(), {
-      scopeKey,
+  it("resets every unsupported capture selection for a server", () => {
+    let state = setDiffModeOverrideInState(emptyState(), {
+      scopeKey: "compare-selection:turn",
       override: {
         serverId: "server-1",
         cwd: "/repo",
         selection: { kind: "turn", agentId: "agent-1" },
       },
     });
+    state = setDiffModeOverrideInState(state, {
+      scopeKey: "compare-selection:checkpoint",
+      override: {
+        serverId: "server-1",
+        cwd: "/repo",
+        selection: { kind: "checkpoint" },
+      },
+    });
+    state = setDiffModeOverrideInState(state, {
+      scopeKey: "compare-selection:other-server",
+      override: {
+        serverId: "server-2",
+        cwd: "/repo",
+        selection: { kind: "turn", agentId: "agent-2" },
+      },
+    });
 
-    const next = resetUnsupportedCaptureSelectionInState(state, {
-      scopeKey,
+    const next = resetUnsupportedCaptureSelectionsInState(state, {
       serverId: "server-1",
-      cwd: "/repo",
-      hasUncommittedChanges: false,
       checkpointsAvailable: true,
       turnDiffsAvailable: false,
     });
 
-    expect(next.diffModeOverrides[scopeKey]).toEqual({
+    expect(next.diffModeOverrides["compare-selection:turn"]).toBeUndefined();
+    expect(next.diffModeOverrides["compare-selection:checkpoint"]).toBeDefined();
+    expect(next.diffModeOverrides["compare-selection:other-server"]).toBeDefined();
+  });
+
+  it("resets every checkpoint selection for one checkout", () => {
+    let state = emptyState();
+    for (const scopeKey of ["compare-selection:left", "compare-selection:right"]) {
+      state = setDiffModeOverrideInState(state, {
+        scopeKey,
+        override: {
+          serverId: "server-1",
+          cwd: "/repo",
+          selection: { kind: "checkpoint" },
+        },
+      });
+    }
+    state = setDiffModeOverrideInState(state, {
+      scopeKey: "compare-selection:other-checkout",
+      override: {
+        serverId: "server-1",
+        cwd: "/other",
+        selection: { kind: "checkpoint" },
+      },
+    });
+
+    const next = resetCheckpointSelectionsInState(state, {
       serverId: "server-1",
       cwd: "/repo",
-      selection: { kind: "base" },
-      isDirtyAtSelection: false,
     });
+
+    expect(next.diffModeOverrides["compare-selection:left"]).toBeUndefined();
+    expect(next.diffModeOverrides["compare-selection:right"]).toBeUndefined();
+    expect(next.diffModeOverrides["compare-selection:other-checkout"]).toBeDefined();
   });
 
   it("keeps state identity when no override is stale", () => {

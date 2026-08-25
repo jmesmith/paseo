@@ -37,7 +37,11 @@ function normalizeCheckoutDiffCompare(compare: CheckoutDiffCompare): CheckoutDif
     return ignoreWhitespace ? { mode: "uncommitted", ignoreWhitespace } : { mode: "uncommitted" };
   }
   if (compare.mode === "checkpoint") {
-    return ignoreWhitespace ? { mode: "checkpoint", ignoreWhitespace } : { mode: "checkpoint" };
+    return {
+      mode: "checkpoint",
+      ...(compare.treeOid ? { treeOid: compare.treeOid } : {}),
+      ...(ignoreWhitespace ? { ignoreWhitespace } : {}),
+    };
   }
   if (compare.mode === "turn") {
     const agentId = compare.agentId.trim();
@@ -76,6 +80,8 @@ export function useCheckoutDiffQuery({
   const compareIgnoreWhitespace = normalizedCompare.ignoreWhitespace;
   const compareAgentId = normalizedCompare.mode === "turn" ? normalizedCompare.agentId : undefined;
   const compareTurnId = normalizedCompare.mode === "turn" ? normalizedCompare.turnId : undefined;
+  const compareCheckpointTreeOid =
+    normalizedCompare.mode === "checkpoint" ? normalizedCompare.treeOid : undefined;
   const queryKey = useMemo(() => {
     const comparisonKey = checkoutDiffQueryKey(
       serverId,
@@ -85,6 +91,7 @@ export function useCheckoutDiffQuery({
       compareIgnoreWhitespace,
       compareAgentId,
       compareTurnId,
+      compareCheckpointTreeOid,
     );
     const normalizedScope = queryScope?.trim();
     return normalizedScope ? [...comparisonKey, "scope", normalizedScope] : comparisonKey;
@@ -96,6 +103,7 @@ export function useCheckoutDiffQuery({
     compareIgnoreWhitespace,
     compareAgentId,
     compareTurnId,
+    compareCheckpointTreeOid,
     queryScope,
   ]);
   const subscriptionId = useMemo(() => `checkoutDiff:${JSON.stringify(queryKey)}`, [queryKey]);

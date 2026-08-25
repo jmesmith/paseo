@@ -29,6 +29,7 @@ export function checkoutDiffQueryKey(
   ignoreWhitespace?: boolean,
   agentId?: string,
   turnId?: string,
+  checkpointTreeOid?: string,
 ) {
   return [
     "checkoutDiff",
@@ -39,6 +40,7 @@ export function checkoutDiffQueryKey(
     ignoreWhitespace === true,
     agentId ?? "",
     turnId ?? "",
+    checkpointTreeOid ?? "",
   ] as const;
 }
 

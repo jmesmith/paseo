@@ -1,6 +1,10 @@
 import { QueryClient, QueryObserver, skipToken } from "@tanstack/react-query";
 import { describe, expect, it } from "vitest";
-import type { MutableDaemonConfig, SessionOutboundMessage } from "@getpaseo/protocol/messages";
+import type {
+  CheckoutDiffCompare,
+  MutableDaemonConfig,
+  SessionOutboundMessage,
+} from "@getpaseo/protocol/messages";
 import { checkoutDiffQueryKey } from "@/git/query-keys";
 import { buildTerminalsQueryKey } from "@/screens/workspace/terminals/state";
 import { daemonConfigQueryKey } from "@/data/daemon-config";
@@ -50,13 +54,7 @@ function createFakeClient(config: { rejectCheckoutDiffSubscribe?: boolean } = {}
   emit: <K extends RouterMessageType>(message: Extract<RouterMessage, { type: K }>) => void;
   subscribeCheckoutDiffCalls: Array<{
     cwd: string;
-    compare: {
-      mode: "uncommitted" | "base" | "checkpoint" | "turn";
-      baseRef?: string;
-      ignoreWhitespace?: boolean;
-      agentId?: string;
-      turnId?: string;
-    };
+    compare: CheckoutDiffCompare;
     subscriptionId: string;
   }>;
   unsubscribeCheckoutDiffCalls: string[];
@@ -72,13 +70,7 @@ function createFakeClient(config: { rejectCheckoutDiffSubscribe?: boolean } = {}
   };
   const subscribeCheckoutDiffCalls: Array<{
     cwd: string;
-    compare: {
-      mode: "uncommitted" | "base" | "checkpoint" | "turn";
-      baseRef?: string;
-      ignoreWhitespace?: boolean;
-      agentId?: string;
-      turnId?: string;
-    };
+    compare: CheckoutDiffCompare;
     subscriptionId: string;
   }> = [];
   const unsubscribeCheckoutDiffCalls: string[] = [];
@@ -318,6 +310,122 @@ describe("server data push router", () => {
       turnState: "completed",
       requestId: `subscription:${subscriptionId}`,
     });
+
+    unsubscribeObserver();
+    unmount();
+  });
+
+  it("resubscribes a selected checkpoint when the baseline tree is replaced", () => {
+    const queryClient = new QueryClient();
+    const fake = createFakeClient();
+    const serverId = "server-1";
+    const cwd = "/repo";
+    const firstTreeOid = "baseline-a";
+    const replacementTreeOid = "baseline-b";
+    const firstKey = checkoutDiffQueryKey(
+      serverId,
+      cwd,
+      "checkpoint",
+      undefined,
+      false,
+      undefined,
+      undefined,
+      firstTreeOid,
+    );
+    const firstSubscriptionId = `checkoutDiff:${JSON.stringify(firstKey)}`;
+    const firstObserver = new QueryObserver(queryClient, {
+      queryKey: firstKey,
+      queryFn: skipToken,
+      enabled: true,
+      gcTime: Infinity,
+      staleTime: Infinity,
+      meta: checkoutDiffPushRoute({
+        enabled: true,
+        serverId,
+        subscriptionId: firstSubscriptionId,
+        cwd,
+        compare: { mode: "checkpoint", treeOid: firstTreeOid },
+      }),
+    });
+    const unsubscribeFirstObserver = firstObserver.subscribe(() => undefined);
+    const unmount = mountServerDataPushRouter({ client: fake.client, queryClient, serverId });
+
+    expect(fake.subscribeCheckoutDiffCalls).toEqual([
+      {
+        cwd,
+        compare: { mode: "checkpoint", treeOid: firstTreeOid },
+        subscriptionId: firstSubscriptionId,
+      },
+    ]);
+
+    unsubscribeFirstObserver();
+    const replacementKey = checkoutDiffQueryKey(
+      serverId,
+      cwd,
+      "checkpoint",
+      undefined,
+      false,
+      undefined,
+      undefined,
+      replacementTreeOid,
+    );
+    const replacementSubscriptionId = `checkoutDiff:${JSON.stringify(replacementKey)}`;
+    const replacementObserver = new QueryObserver(queryClient, {
+      queryKey: replacementKey,
+      queryFn: skipToken,
+      enabled: true,
+      gcTime: Infinity,
+      staleTime: Infinity,
+      meta: checkoutDiffPushRoute({
+        enabled: true,
+        serverId,
+        subscriptionId: replacementSubscriptionId,
+        cwd,
+        compare: { mode: "checkpoint", treeOid: replacementTreeOid },
+      }),
+    });
+    const unsubscribeReplacementObserver = replacementObserver.subscribe(() => undefined);
+
+    expect(fake.subscribeCheckoutDiffCalls).toEqual([
+      {
+        cwd,
+        compare: { mode: "checkpoint", treeOid: firstTreeOid },
+        subscriptionId: firstSubscriptionId,
+      },
+      {
+        cwd,
+        compare: { mode: "checkpoint", treeOid: replacementTreeOid },
+        subscriptionId: replacementSubscriptionId,
+      },
+    ]);
+
+    unsubscribeReplacementObserver();
+    unmount();
+  });
+
+  it("ignores malformed turn route metadata without an agent id", () => {
+    const queryClient = new QueryClient();
+    const fake = createFakeClient();
+    const serverId = "server-1";
+    const observer = new QueryObserver(queryClient, {
+      queryKey: ["malformed-turn-route"],
+      queryFn: skipToken,
+      enabled: true,
+      meta: {
+        serverData: {
+          domain: "checkoutDiff",
+          enabled: true,
+          serverId,
+          subscriptionId: "malformed-turn",
+          cwd: "/repo",
+          compare: { mode: "turn" },
+        },
+      },
+    });
+    const unsubscribeObserver = observer.subscribe(() => undefined);
+    const unmount = mountServerDataPushRouter({ client: fake.client, queryClient, serverId });
+
+    expect(fake.subscribeCheckoutDiffCalls).toEqual([]);
 
     unsubscribeObserver();
     unmount();

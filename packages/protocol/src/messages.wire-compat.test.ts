@@ -317,10 +317,10 @@ describe("wire schema compatibility", () => {
       type: "subscribe_checkout_diff_request",
       subscriptionId: "sub-2",
       cwd: "/repo",
-      compare: { mode: "checkpoint" },
+      compare: { mode: "checkpoint", treeOid: "c".repeat(40) },
       requestId: "req-2",
     });
-    expect(checkpoint.compare.mode).toBe("checkpoint");
+    expect(checkpoint.compare).toEqual({ mode: "checkpoint", treeOid: "c".repeat(40) });
 
     const turnLatest = SubscribeCheckoutDiffRequestSchema.parse({
       type: "subscribe_checkout_diff_request",

@@ -43,3 +43,39 @@ export function resolveChangesCompareSelection(
   }
   return input.selection;
 }
+
+export function buildCheckoutDiffCompare(input: {
+  selection: ChangesCompareSelection;
+  baseRef: string | undefined;
+  checkpointTreeOid: string | undefined;
+  ignoreWhitespace: boolean;
+}): CheckoutDiffCompare {
+  const ignoreWhitespace = input.ignoreWhitespace ? true : undefined;
+  if (input.selection.kind === "turn") {
+    return {
+      mode: "turn",
+      agentId: input.selection.agentId,
+      ...(input.selection.turnId ? { turnId: input.selection.turnId } : {}),
+      ...(ignoreWhitespace ? { ignoreWhitespace } : {}),
+    };
+  }
+  if (input.selection.kind === "checkpoint") {
+    return {
+      mode: "checkpoint",
+      ...(input.checkpointTreeOid ? { treeOid: input.checkpointTreeOid } : {}),
+      ...(ignoreWhitespace ? { ignoreWhitespace } : {}),
+    };
+  }
+  if (input.selection.kind === "base") {
+    return {
+      mode: "base",
+      ...(input.baseRef ? { baseRef: input.baseRef } : {}),
+      ...(ignoreWhitespace ? { ignoreWhitespace } : {}),
+    };
+  }
+  return {
+    mode: "uncommitted",
+    ...(ignoreWhitespace ? { ignoreWhitespace } : {}),
+  };
+}
+import type { CheckoutDiffCompare } from "@getpaseo/protocol/messages";

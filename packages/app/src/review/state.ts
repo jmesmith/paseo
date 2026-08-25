@@ -96,11 +96,18 @@ export function expireStaleDiffModeOverridesInState(
         override.isDirtyAtSelection !== input.isDirty,
     )
     .map(([scopeKey]) => scopeKey);
-  if (staleScopeKeys.length === 0) {
+  return removeDiffModeOverridesInState(state, staleScopeKeys);
+}
+
+function removeDiffModeOverridesInState(
+  state: ReviewDraftStoreState,
+  scopeKeys: string[],
+): ReviewDraftStoreState {
+  if (scopeKeys.length === 0) {
     return state;
   }
   const next = { ...state.diffModeOverrides };
-  for (const scopeKey of staleScopeKeys) {
+  for (const scopeKey of scopeKeys) {
     delete next[scopeKey];
   }
   return { ...state, diffModeOverrides: next };
@@ -126,36 +133,41 @@ export function resolveCompareSelection(input: {
   return deriveGitCompareSelection(hasUncommittedChanges);
 }
 
-export function resetUnsupportedCaptureSelectionInState(
+export function resetUnsupportedCaptureSelectionsInState(
   state: ReviewDraftStoreState,
   input: {
-    scopeKey: string;
     serverId: string;
-    cwd: string;
-    hasUncommittedChanges: boolean;
-    checkpointsAvailable: boolean | null;
-    turnDiffsAvailable: boolean | null;
+    checkpointsAvailable: boolean;
+    turnDiffsAvailable: boolean;
   },
 ): ReviewDraftStoreState {
-  const override = state.diffModeOverrides[input.scopeKey];
-  if (!override) {
-    return state;
-  }
-  const unsupported =
-    (override.selection.kind === "checkpoint" && input.checkpointsAvailable === false) ||
-    (override.selection.kind === "turn" && input.turnDiffsAvailable === false);
-  if (!unsupported) {
-    return state;
-  }
-  return setDiffModeOverrideInState(state, {
-    scopeKey: input.scopeKey,
-    override: {
-      serverId: input.serverId,
-      cwd: input.cwd,
-      selection: deriveGitCompareSelection(input.hasUncommittedChanges),
-      isDirtyAtSelection: input.hasUncommittedChanges,
-    },
-  });
+  const staleScopeKeys = Object.entries(state.diffModeOverrides)
+    .filter(([, override]) => {
+      if (override.serverId !== input.serverId) {
+        return false;
+      }
+      return (
+        (override.selection.kind === "checkpoint" && !input.checkpointsAvailable) ||
+        (override.selection.kind === "turn" && !input.turnDiffsAvailable)
+      );
+    })
+    .map(([scopeKey]) => scopeKey);
+  return removeDiffModeOverridesInState(state, staleScopeKeys);
+}
+
+export function resetCheckpointSelectionsInState(
+  state: ReviewDraftStoreState,
+  input: { serverId: string; cwd: string },
+): ReviewDraftStoreState {
+  const staleScopeKeys = Object.entries(state.diffModeOverrides)
+    .filter(
+      ([, override]) =>
+        override.serverId === input.serverId &&
+        override.cwd === input.cwd &&
+        override.selection.kind === "checkpoint",
+    )
+    .map(([scopeKey]) => scopeKey);
+  return removeDiffModeOverridesInState(state, staleScopeKeys);
 }
 
 export function addCommentToState(

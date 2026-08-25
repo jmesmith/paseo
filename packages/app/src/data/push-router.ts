@@ -1,8 +1,10 @@
 import type { Query, QueryCacheNotifyEvent, QueryClient, QueryKey } from "@tanstack/react-query";
-import type {
-  ListTerminalsResponse,
-  MutableDaemonConfig,
-  SessionOutboundMessage,
+import {
+  CheckoutDiffCompareSchema,
+  type CheckoutDiffCompare,
+  type ListTerminalsResponse,
+  type MutableDaemonConfig,
+  type SessionOutboundMessage,
 } from "@getpaseo/protocol/messages";
 import { agentCommandsQueryRoot } from "@/hooks/agent-commands-query";
 import { orderCheckoutDiffFiles } from "@/git/diff-order";
@@ -35,14 +37,6 @@ type ServerDataEventType =
 type CheckoutDiffResponsePayload = SubscribeCheckoutDiffResponseMessage["payload"];
 type CheckoutDiffCachePayload = Omit<CheckoutDiffResponsePayload, "subscriptionId">;
 type ListTerminalsPayload = ListTerminalsResponse["payload"];
-
-interface CheckoutDiffCompare {
-  mode: "uncommitted" | "base" | "checkpoint" | "turn";
-  baseRef?: string;
-  ignoreWhitespace?: boolean;
-  agentId?: string;
-  turnId?: string;
-}
 
 interface CheckoutDiffRoute {
   domain: "checkoutDiff";
@@ -699,64 +693,58 @@ function readServerDataRoute(value: Record<string, unknown>): ServerDataRoute | 
 }
 
 function readCheckoutDiffCompare(value: unknown): CheckoutDiffCompare | null {
-  if (!isRecord(value)) {
-    return null;
-  }
-  const mode = value.mode;
-  const baseRef = value.baseRef;
-  const ignoreWhitespace = value.ignoreWhitespace;
-  const agentId = value.agentId;
-  const turnId = value.turnId;
-  if (mode !== "uncommitted" && mode !== "base" && mode !== "checkpoint" && mode !== "turn") {
-    return null;
-  }
-  if (baseRef !== undefined && typeof baseRef !== "string") {
-    return null;
-  }
-  if (ignoreWhitespace !== undefined && typeof ignoreWhitespace !== "boolean") {
-    return null;
-  }
-  if (agentId !== undefined && typeof agentId !== "string") {
-    return null;
-  }
-  if (turnId !== undefined && typeof turnId !== "string") {
-    return null;
-  }
-  return {
-    mode,
-    ...(baseRef ? { baseRef } : {}),
-    ...(ignoreWhitespace !== undefined ? { ignoreWhitespace } : {}),
-    ...(agentId ? { agentId } : {}),
-    ...(turnId ? { turnId } : {}),
-  };
+  const parsed = CheckoutDiffCompareSchema.safeParse(value);
+  return parsed.success ? parsed.data : null;
 }
 
 function areCheckoutDiffRoutesEqual(
   left: CheckoutDiffRoute | undefined,
   right: CheckoutDiffRoute,
 ): boolean {
-  return (
-    left?.serverId === right.serverId &&
-    left.subscriptionId === right.subscriptionId &&
-    left.cwd === right.cwd &&
-    left.compare.mode === right.compare.mode &&
-    left.compare.baseRef === right.compare.baseRef &&
-    left.compare.ignoreWhitespace === right.compare.ignoreWhitespace &&
-    left.compare.agentId === right.compare.agentId &&
-    left.compare.turnId === right.compare.turnId
-  );
+  if (
+    !left ||
+    left.serverId !== right.serverId ||
+    left.subscriptionId !== right.subscriptionId ||
+    left.cwd !== right.cwd ||
+    left.compare.ignoreWhitespace !== right.compare.ignoreWhitespace
+  ) {
+    return false;
+  }
+  if (left.compare.mode === "turn" && right.compare.mode === "turn") {
+    return (
+      left.compare.agentId === right.compare.agentId && left.compare.turnId === right.compare.turnId
+    );
+  }
+  if (left.compare.mode === "checkpoint" && right.compare.mode === "checkpoint") {
+    return left.compare.treeOid === right.compare.treeOid;
+  }
+  if (left.compare.mode === "base" && right.compare.mode === "base") {
+    return left.compare.baseRef === right.compare.baseRef;
+  }
+  if (left.compare.mode === "uncommitted" && right.compare.mode === "uncommitted") {
+    return left.compare.baseRef === right.compare.baseRef;
+  }
+  return false;
 }
 
 function isCheckoutDiffQueryKeyForRoute(queryKey: QueryKey, route: CheckoutDiffRoute): boolean {
+  const baseRef =
+    route.compare.mode === "base" || route.compare.mode === "uncommitted"
+      ? route.compare.baseRef
+      : undefined;
+  const agentId = route.compare.mode === "turn" ? route.compare.agentId : undefined;
+  const turnId = route.compare.mode === "turn" ? route.compare.turnId : undefined;
+  const checkpointTreeOid = route.compare.mode === "checkpoint" ? route.compare.treeOid : undefined;
   return (
     queryKey[0] === "checkoutDiff" &&
     queryKey[1] === route.serverId &&
     queryKey[2] === route.cwd &&
     queryKey[3] === route.compare.mode &&
-    queryKey[4] === (route.compare.baseRef ?? "") &&
+    queryKey[4] === (baseRef ?? "") &&
     queryKey[5] === (route.compare.ignoreWhitespace === true) &&
-    queryKey[6] === (route.compare.agentId ?? "") &&
-    queryKey[7] === (route.compare.turnId ?? "")
+    queryKey[6] === (agentId ?? "") &&
+    queryKey[7] === (turnId ?? "") &&
+    queryKey[8] === (checkpointTreeOid ?? "")
   );
 }
 

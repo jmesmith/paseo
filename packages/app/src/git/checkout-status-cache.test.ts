@@ -94,6 +94,13 @@ function setDiffModeOverride(isDirtyAtSelection: boolean): void {
   });
 }
 
+function setCheckpointOverride(scopeKey: string, overrideCwd = cwd): void {
+  useReviewDraftStore.getState().setDiffModeOverride({
+    scopeKey,
+    override: { serverId, cwd: overrideCwd, selection: { kind: "checkpoint" } },
+  });
+}
+
 function createQueryClient(): QueryClient {
   return new QueryClient({ defaultOptions: { queries: { retry: false } } });
 }
@@ -257,6 +264,46 @@ describe("applyCheckoutStatusUpdateFromEvent", () => {
     });
 
     expect(useReviewDraftStore.getState().diffModeOverrides["review:scope"]).toBeDefined();
+  });
+
+  it("resets checkpoint selections on every surface when a pushed clear reports no baseline", () => {
+    const queryClient = createQueryClient();
+    setCheckpointOverride("compare-selection:left");
+    setCheckpointOverride("compare-selection:right");
+    setCheckpointOverride("compare-selection:other-checkout", "/other");
+
+    applyCheckoutStatusUpdateFromEvent({
+      queryClient,
+      serverId,
+      message: checkoutStatusUpdate(checkoutStatus()),
+    });
+
+    const overrides = useReviewDraftStore.getState().diffModeOverrides;
+    expect(overrides["compare-selection:left"]).toBeUndefined();
+    expect(overrides["compare-selection:right"]).toBeUndefined();
+    expect(overrides["compare-selection:other-checkout"]).toBeDefined();
+  });
+
+  it("keeps checkpoint selections while status names the current baseline", () => {
+    const queryClient = createQueryClient();
+    setCheckpointOverride("compare-selection:left");
+
+    applyCheckoutStatusUpdateFromEvent({
+      queryClient,
+      serverId,
+      message: checkoutStatusUpdate(
+        checkoutStatus({
+          checkpointBaseline: {
+            treeOid: "baseline-a",
+            capturedAt: "2026-08-24T12:00:00.000Z",
+          },
+        }),
+      ),
+    });
+
+    expect(
+      useReviewDraftStore.getState().diffModeOverrides["compare-selection:left"],
+    ).toBeDefined();
   });
 
   it("invalidates PR detail queries when the prStatus changes, ignoring the volatile requestId", () => {

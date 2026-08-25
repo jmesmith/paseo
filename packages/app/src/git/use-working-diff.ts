@@ -7,13 +7,13 @@ import {
   buildCompareSelectionScopeKey,
   buildReviewDraftKey,
   useInlineReviewController,
-  useResetUnsupportedCaptureSelection,
   useResolvedCompareSelection,
   useReviewAttachmentSnapshot,
   useSetDiffModeOverride,
 } from "@/review";
 import {
   deriveGitCompareSelection,
+  buildCheckoutDiffCompare,
   isGitCompareMode,
   resolveChangesCompareSelection,
   type ChangesCompareMode,
@@ -135,25 +135,6 @@ export function useWorkingDiff({
   });
   const compareMode = compareSelection.kind;
   const setDiffModeOverride = useSetDiffModeOverride();
-  const resetUnsupportedCaptureSelection = useResetUnsupportedCaptureSelection();
-  useEffect(() => {
-    resetUnsupportedCaptureSelection({
-      scopeKey: selectionScopeKey,
-      serverId,
-      cwd,
-      hasUncommittedChanges,
-      checkpointsAvailable,
-      turnDiffsAvailable,
-    });
-  }, [
-    checkpointsAvailable,
-    cwd,
-    hasUncommittedChanges,
-    resetUnsupportedCaptureSelection,
-    selectionScopeKey,
-    serverId,
-    turnDiffsAvailable,
-  ]);
   const selectGitDiffMode = useCallback(
     (nextMode: "uncommitted" | "base") => {
       setDiffModeOverride({
@@ -198,25 +179,16 @@ export function useWorkingDiff({
   }, [cwd, focusedAgentId, selectionScopeKey, serverId, setDiffModeOverride]);
 
   const gitCompare = isGitCompareMode(compareMode);
-  const diffCompare = useMemo<CheckoutDiffCompare>(() => {
-    const whitespace = ignoreWhitespace ? { ignoreWhitespace: true } : {};
-    if (compareSelection.kind === "turn") {
-      return {
-        mode: "turn",
-        agentId: compareSelection.agentId,
-        ...(compareSelection.turnId ? { turnId: compareSelection.turnId } : {}),
-        ...whitespace,
-      };
-    }
-    if (compareSelection.kind === "base") {
-      return {
-        mode: "base",
-        ...(baseRef ? { baseRef } : {}),
-        ...whitespace,
-      };
-    }
-    return { mode: compareSelection.kind, ...whitespace };
-  }, [baseRef, compareSelection, ignoreWhitespace]);
+  const diffCompare = useMemo<CheckoutDiffCompare>(
+    () =>
+      buildCheckoutDiffCompare({
+        selection: compareSelection,
+        baseRef,
+        checkpointTreeOid: status?.checkpointBaseline?.treeOid,
+        ignoreWhitespace,
+      }),
+    [baseRef, compareSelection, ignoreWhitespace, status?.checkpointBaseline?.treeOid],
+  );
   const {
     files,
     payloadError: diffPayloadError,
