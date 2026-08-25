@@ -179,4 +179,12 @@ describe("checkout query keys", () => {
       checkoutDiffQueryKey(serverId, cwd, "turn", undefined, false, "agent-b"),
     );
   });
+
+  it("identifies pinned turn diffs by turn", () => {
+    expect(
+      checkoutDiffQueryKey(serverId, cwd, "turn", undefined, false, "agent-a", "turn-1"),
+    ).not.toEqual(
+      checkoutDiffQueryKey(serverId, cwd, "turn", undefined, false, "agent-a", "turn-2"),
+    );
+  });
 });

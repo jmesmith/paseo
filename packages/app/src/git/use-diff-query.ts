@@ -1,22 +1,27 @@
 import { useMemo } from "react";
+import type { z } from "zod";
 import { useRetainedPanelActive } from "@/components/retained-panel";
 import { useReplicaQuery } from "@/data/query";
 import { checkoutDiffPushRoute } from "@/data/push-router";
 import { useHostRuntimeIsConnected } from "@/runtime/host-runtime";
-import type { ParsedDiffFile, SubscribeCheckoutDiffResponse } from "@getpaseo/protocol/messages";
+import {
+  CheckoutDiffCompareSchema,
+  type ParsedDiffFile,
+  type SubscribeCheckoutDiffResponse,
+} from "@getpaseo/protocol/messages";
 import { checkoutDiffQueryKey } from "@/git/query-keys";
 
-interface UseCheckoutDiffQueryOptions {
+interface UseCheckoutDiffQueryCommonOptions {
   serverId: string;
   cwd: string;
-  mode: "uncommitted" | "base" | "checkpoint" | "turn";
-  baseRef?: string;
-  ignoreWhitespace?: boolean;
-  agentId?: string;
-  turnId?: string;
   enabled?: boolean;
   queryScope?: string;
 }
+
+export type CheckoutDiffCompare = z.infer<typeof CheckoutDiffCompareSchema>;
+type UseCheckoutDiffQueryOptions = UseCheckoutDiffQueryCommonOptions & {
+  compare: CheckoutDiffCompare;
+};
 
 type CheckoutDiffQueryPayload = Omit<SubscribeCheckoutDiffResponse["payload"], "subscriptionId">;
 
@@ -26,29 +31,20 @@ export type DiffHunk = ParsedDiffFile["hunks"][number];
 export type DiffLine = DiffHunk["lines"][number];
 export type HighlightToken = NonNullable<DiffLine["tokens"]>[number];
 
-function normalizeCheckoutDiffCompare(compare: {
-  mode: "uncommitted" | "base" | "checkpoint" | "turn";
-  baseRef?: string;
-  ignoreWhitespace?: boolean;
-  agentId?: string;
-  turnId?: string;
-}): {
-  mode: "uncommitted" | "base" | "checkpoint" | "turn";
-  baseRef?: string;
-  ignoreWhitespace?: boolean;
-  agentId?: string;
-  turnId?: string;
-} {
+function normalizeCheckoutDiffCompare(compare: CheckoutDiffCompare): CheckoutDiffCompare {
   const ignoreWhitespace = compare.ignoreWhitespace === true ? true : undefined;
-  if (compare.mode === "uncommitted" || compare.mode === "checkpoint") {
-    return ignoreWhitespace ? { mode: compare.mode, ignoreWhitespace } : { mode: compare.mode };
+  if (compare.mode === "uncommitted") {
+    return ignoreWhitespace ? { mode: "uncommitted", ignoreWhitespace } : { mode: "uncommitted" };
+  }
+  if (compare.mode === "checkpoint") {
+    return ignoreWhitespace ? { mode: "checkpoint", ignoreWhitespace } : { mode: "checkpoint" };
   }
   if (compare.mode === "turn") {
-    const agentId = compare.agentId?.trim();
+    const agentId = compare.agentId.trim();
     const turnId = compare.turnId?.trim();
     return {
       mode: "turn",
-      ...(agentId ? { agentId } : {}),
+      agentId,
       ...(turnId ? { turnId } : {}),
       ...(ignoreWhitespace ? { ignoreWhitespace } : {}),
     };
@@ -64,26 +60,22 @@ function normalizeCheckoutDiffCompare(compare: {
 export function useCheckoutDiffQuery({
   serverId,
   cwd,
-  mode,
-  baseRef,
-  ignoreWhitespace,
-  agentId,
-  turnId,
+  compare,
   enabled = true,
   queryScope,
 }: UseCheckoutDiffQueryOptions) {
   const retainedPanelActive = useRetainedPanelActive();
   const queryEnabled = enabled && retainedPanelActive;
   const isConnected = useHostRuntimeIsConnected(serverId);
-  const normalizedCompare = useMemo(
-    () => normalizeCheckoutDiffCompare({ mode, baseRef, ignoreWhitespace, agentId, turnId }),
-    [mode, baseRef, ignoreWhitespace, agentId, turnId],
-  );
+  const normalizedCompare = useMemo(() => normalizeCheckoutDiffCompare(compare), [compare]);
   const compareMode = normalizedCompare.mode;
-  const compareBaseRef = normalizedCompare.baseRef;
+  const compareBaseRef =
+    normalizedCompare.mode === "base" || normalizedCompare.mode === "uncommitted"
+      ? normalizedCompare.baseRef
+      : undefined;
   const compareIgnoreWhitespace = normalizedCompare.ignoreWhitespace;
-  const compareAgentId = normalizedCompare.agentId;
-  const compareTurnId = normalizedCompare.turnId;
+  const compareAgentId = normalizedCompare.mode === "turn" ? normalizedCompare.agentId : undefined;
+  const compareTurnId = normalizedCompare.mode === "turn" ? normalizedCompare.turnId : undefined;
   const queryKey = useMemo(() => {
     const comparisonKey = checkoutDiffQueryKey(
       serverId,
@@ -118,13 +110,7 @@ export function useCheckoutDiffQuery({
       serverId,
       subscriptionId,
       cwd,
-      compare: {
-        mode: compareMode,
-        ...(compareBaseRef ? { baseRef: compareBaseRef } : {}),
-        ...(compareIgnoreWhitespace ? { ignoreWhitespace: true } : {}),
-        ...(compareAgentId ? { agentId: compareAgentId } : {}),
-        ...(compareTurnId ? { turnId: compareTurnId } : {}),
-      },
+      compare: normalizedCompare,
     }),
   });
 

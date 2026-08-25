@@ -4,9 +4,10 @@ import {
   useWorkspaceAttachmentsStore,
 } from "@/attachments/workspace-attachments-store";
 import {
+  buildCompareSelectionScopeKey,
   buildReviewDraftKey,
-  buildReviewDraftScopeKey,
   useInlineReviewController,
+  useResetUnsupportedCaptureSelection,
   useResolvedCompareSelection,
   useReviewAttachmentSnapshot,
   useSetDiffModeOverride,
@@ -17,7 +18,7 @@ import {
   resolveChangesCompareSelection,
   type ChangesCompareMode,
 } from "@/git/compare-mode";
-import { useCheckoutDiffQuery } from "@/git/use-diff-query";
+import { type CheckoutDiffCompare, useCheckoutDiffQuery } from "@/git/use-diff-query";
 import { useCheckoutStatusQuery, type CheckoutStatusPayload } from "@/git/use-status-query";
 import { useSessionStore } from "@/stores/session-store";
 
@@ -59,7 +60,7 @@ function readCheckoutGitFacts(
 function resolveReviewDraftKey(input: {
   gitCompare: boolean;
   compareMode: ChangesCompareMode;
-  modeScopeKey: string;
+  selectionScopeKey: string;
   serverId: string;
   workspaceId: string | null | undefined;
   cwd: string;
@@ -67,7 +68,7 @@ function resolveReviewDraftKey(input: {
   ignoreWhitespace: boolean;
 }): string {
   if (!input.gitCompare || !isGitCompareMode(input.compareMode)) {
-    return `${input.modeScopeKey}:inactive-review`;
+    return `${input.selectionScopeKey}:inactive-review`;
   }
   return buildReviewDraftKey({
     serverId: input.serverId,
@@ -97,28 +98,29 @@ export function useWorkingDiff({
   } = useCheckoutStatusQuery({ serverId, cwd });
   const { isGit, notGit, statusErrorMessage, baseRef, hasUncommittedChanges, currentBranchName } =
     readCheckoutGitFacts(status ?? undefined, isStatusError, statusError);
-  const serverInfo = useSessionStore((state) => state.sessions[serverId]?.serverInfo ?? null);
-  const checkpointsAvailable = serverInfo
-    ? serverInfo.features?.checkoutCheckpoints === true
-    : null;
-  const turnDiffsAvailable = serverInfo ? serverInfo.features?.turnDiffs === true : null;
+  const checkpointsAvailable = useSessionStore((state) => {
+    const serverInfo = state.sessions[serverId]?.serverInfo ?? null;
+    return serverInfo ? serverInfo.features?.checkoutCheckpoints === true : null;
+  });
+  const turnDiffsAvailable = useSessionStore((state) => {
+    const serverInfo = state.sessions[serverId]?.serverInfo ?? null;
+    return serverInfo ? serverInfo.features?.turnDiffs === true : null;
+  });
   const checkpointsEnabled = checkpointsAvailable === true;
   const turnDiffsEnabled = turnDiffsAvailable === true;
 
-  const reviewDraftScopeKey = useMemo(
+  const selectionScopeKey = useMemo(
     () =>
-      buildReviewDraftScopeKey({
+      buildCompareSelectionScopeKey({
         serverId,
         workspaceId,
         cwd,
-        baseRef,
-        ignoreWhitespace,
+        surface: modeScope,
       }),
-    [baseRef, cwd, ignoreWhitespace, serverId, workspaceId],
+    [cwd, modeScope, serverId, workspaceId],
   );
-  const modeScopeKey = `${reviewDraftScopeKey}:surface=${encodeURIComponent(modeScope)}`;
   const selectedCompare = useResolvedCompareSelection({
-    scopeKey: modeScopeKey,
+    scopeKey: selectionScopeKey,
     hasUncommittedChanges,
   });
   const derivedGitSelection = useMemo(
@@ -133,35 +135,29 @@ export function useWorkingDiff({
   });
   const compareMode = compareSelection.kind;
   const setDiffModeOverride = useSetDiffModeOverride();
-  const captureSelectionUnsupported =
-    (selectedCompare.kind === "checkpoint" && checkpointsAvailable === false) ||
-    (selectedCompare.kind === "turn" && turnDiffsAvailable === false);
+  const resetUnsupportedCaptureSelection = useResetUnsupportedCaptureSelection();
   useEffect(() => {
-    if (!captureSelectionUnsupported) {
-      return;
-    }
-    setDiffModeOverride({
-      scopeKey: modeScopeKey,
-      override: {
-        serverId,
-        cwd,
-        selection: derivedGitSelection,
-        isDirtyAtSelection: hasUncommittedChanges,
-      },
+    resetUnsupportedCaptureSelection({
+      scopeKey: selectionScopeKey,
+      serverId,
+      cwd,
+      hasUncommittedChanges,
+      checkpointsAvailable,
+      turnDiffsAvailable,
     });
   }, [
-    captureSelectionUnsupported,
+    checkpointsAvailable,
     cwd,
-    derivedGitSelection,
     hasUncommittedChanges,
-    modeScopeKey,
+    resetUnsupportedCaptureSelection,
+    selectionScopeKey,
     serverId,
-    setDiffModeOverride,
+    turnDiffsAvailable,
   ]);
   const selectGitDiffMode = useCallback(
     (nextMode: "uncommitted" | "base") => {
       setDiffModeOverride({
-        scopeKey: modeScopeKey,
+        scopeKey: selectionScopeKey,
         override: {
           serverId,
           cwd,
@@ -170,35 +166,57 @@ export function useWorkingDiff({
         },
       });
     },
-    [cwd, hasUncommittedChanges, modeScopeKey, serverId, setDiffModeOverride],
+    [cwd, hasUncommittedChanges, selectionScopeKey, serverId, setDiffModeOverride],
   );
   const selectUncommitted = useCallback(
     () => selectGitDiffMode("uncommitted"),
     [selectGitDiffMode],
   );
   const selectBase = useCallback(() => selectGitDiffMode("base"), [selectGitDiffMode]);
+  const selectDerivedGit = useCallback(
+    () => selectGitDiffMode(derivedGitSelection.kind),
+    [derivedGitSelection.kind, selectGitDiffMode],
+  );
   const selectCheckpoint = useCallback(() => {
     setDiffModeOverride({
-      scopeKey: modeScopeKey,
+      scopeKey: selectionScopeKey,
       override: { serverId, cwd, selection: { kind: "checkpoint" } },
     });
-  }, [cwd, modeScopeKey, serverId, setDiffModeOverride]);
+  }, [cwd, selectionScopeKey, serverId, setDiffModeOverride]);
   const selectTurn = useCallback(() => {
     if (!focusedAgentId) {
       return;
     }
     setDiffModeOverride({
-      scopeKey: modeScopeKey,
+      scopeKey: selectionScopeKey,
       override: {
         serverId,
         cwd,
         selection: { kind: "turn", agentId: focusedAgentId },
       },
     });
-  }, [cwd, focusedAgentId, modeScopeKey, serverId, setDiffModeOverride]);
+  }, [cwd, focusedAgentId, selectionScopeKey, serverId, setDiffModeOverride]);
 
   const gitCompare = isGitCompareMode(compareMode);
-  const turnSelection = compareSelection.kind === "turn" ? compareSelection : null;
+  const diffCompare = useMemo<CheckoutDiffCompare>(() => {
+    const whitespace = ignoreWhitespace ? { ignoreWhitespace: true } : {};
+    if (compareSelection.kind === "turn") {
+      return {
+        mode: "turn",
+        agentId: compareSelection.agentId,
+        ...(compareSelection.turnId ? { turnId: compareSelection.turnId } : {}),
+        ...whitespace,
+      };
+    }
+    if (compareSelection.kind === "base") {
+      return {
+        mode: "base",
+        ...(baseRef ? { baseRef } : {}),
+        ...whitespace,
+      };
+    }
+    return { mode: compareSelection.kind, ...whitespace };
+  }, [baseRef, compareSelection, ignoreWhitespace]);
   const {
     files,
     payloadError: diffPayloadError,
@@ -208,11 +226,7 @@ export function useWorkingDiff({
   } = useCheckoutDiffQuery({
     serverId,
     cwd,
-    mode: compareMode,
-    baseRef,
-    ignoreWhitespace,
-    agentId: turnSelection?.agentId,
-    turnId: turnSelection?.turnId,
+    compare: diffCompare,
     enabled: enabled && isGit,
     queryScope,
   });
@@ -221,14 +235,23 @@ export function useWorkingDiff({
       resolveReviewDraftKey({
         gitCompare,
         compareMode,
-        modeScopeKey,
+        selectionScopeKey,
         serverId,
         workspaceId,
         cwd,
         baseRef,
         ignoreWhitespace,
       }),
-    [baseRef, compareMode, cwd, gitCompare, ignoreWhitespace, modeScopeKey, serverId, workspaceId],
+    [
+      baseRef,
+      compareMode,
+      cwd,
+      gitCompare,
+      ignoreWhitespace,
+      selectionScopeKey,
+      serverId,
+      workspaceId,
+    ],
   );
   const reviewActions = useInlineReviewController({ reviewDraftKey });
   const reviewAttachment = useReviewAttachmentSnapshot({
@@ -250,6 +273,7 @@ export function useWorkingDiff({
     diffMode: compareMode,
     selectUncommitted,
     selectBase,
+    selectDerivedGit,
     selectCheckpoint,
     selectTurn,
     files,

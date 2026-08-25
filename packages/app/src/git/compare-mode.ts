@@ -8,6 +8,9 @@ export type CaptureCompareSelection =
   | { kind: "turn"; agentId: string; turnId?: string };
 export type ChangesCompareSelection = GitCompareSelection | CaptureCompareSelection;
 
+const UNCOMMITTED_SELECTION: GitCompareSelection = { kind: "uncommitted" };
+const BASE_SELECTION: GitCompareSelection = { kind: "base" };
+
 export function isGitCompareMode(mode: ChangesCompareMode): mode is GitCompareMode {
   return mode === "uncommitted" || mode === "base";
 }
@@ -19,7 +22,7 @@ export function isGitCompareSelection(
 }
 
 export function deriveGitCompareSelection(hasUncommittedChanges: boolean): GitCompareSelection {
-  return { kind: hasUncommittedChanges ? "uncommitted" : "base" };
+  return hasUncommittedChanges ? UNCOMMITTED_SELECTION : BASE_SELECTION;
 }
 
 interface ResolveChangesCompareSelectionInput {

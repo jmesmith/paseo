@@ -5,8 +5,9 @@ import type { GitCompareMode } from "@/git/compare-mode";
 import { createValidatedPersistStorage } from "@/storage/validated-persist-storage";
 import {
   buildReviewAttachmentSnapshot,
+  buildCompareSelectionScopeKey,
   buildReviewDraftKey,
-  buildReviewDraftScopeKey,
+  selectDiffModeOverride,
 } from "./store";
 import {
   addCommentToState,
@@ -15,6 +16,7 @@ import {
   type DiffModeOverride,
   expireStaleDiffModeOverridesInState,
   normalizePersistedState,
+  resetUnsupportedCaptureSelectionInState,
   resolveCompareSelection,
   type ReviewDraftComment,
   type ReviewDraftStoreState,
@@ -129,19 +131,25 @@ describe("buildReviewDraftKey", () => {
     ).toBe("review:server=local:cwd=%2Frepo:mode=base:base=main:ignoreWhitespace=false");
   });
 
-  it("builds a mode-free scope key for diff mode override sharing", () => {
-    const scope = buildReviewDraftScopeKey({
+  it("scopes compare selections by server, workspace-or-cwd, and surface", () => {
+    const scope = buildCompareSelectionScopeKey({
       serverId: "local",
       workspaceId: "workspace-1",
       cwd: "/repo",
-      baseRef: "main",
-      ignoreWhitespace: false,
+      surface: "right-sidebar",
     });
 
     expect(scope).toBe(
-      "review:server=local:workspace=workspace-1:base=main:ignoreWhitespace=false",
+      "compare-selection:server=local:workspace=workspace-1:surface=right-sidebar",
     );
-    expect(scope).not.toContain("mode=");
+    expect(
+      buildCompareSelectionScopeKey({
+        serverId: "local",
+        workspaceId: null,
+        cwd: "/repo/",
+        surface: "right-sidebar",
+      }),
+    ).toBe("compare-selection:server=local:cwd=%2Frepo:surface=right-sidebar");
   });
 });
 
@@ -223,6 +231,83 @@ describe("serializeReviewDraftState", () => {
 });
 
 describe("diff mode override", () => {
+  it("keeps the selected override reference stable across unrelated store updates", () => {
+    const scopeKey = "compare-selection:scope";
+    const state = setDiffModeOverrideInState(emptyState(), {
+      scopeKey,
+      override: {
+        serverId: "server-1",
+        cwd: "/repo",
+        selection: { kind: "turn", agentId: "agent-1" },
+      },
+    });
+    const first = selectDiffModeOverride(state, scopeKey);
+
+    expect(selectDiffModeOverride(state, scopeKey)).toBe(first);
+    const withUnrelatedDraft = addCommentToState(state, {
+      key: "review:unrelated",
+      comment: makeComment(),
+    });
+    expect(selectDiffModeOverride(withUnrelatedDraft, scopeKey)).toBe(first);
+  });
+
+  it("returns stable singleton selections when no override exists", () => {
+    const dirty = { override: undefined, hasUncommittedChanges: true };
+    const clean = { override: undefined, hasUncommittedChanges: false };
+
+    expect(resolveCompareSelection(dirty)).toBe(resolveCompareSelection(dirty));
+    expect(resolveCompareSelection(clean)).toBe(resolveCompareSelection(clean));
+  });
+
+  it("keeps Latest turn selected across whitespace and base-ref changes", () => {
+    const selectionScope = buildCompareSelectionScopeKey({
+      serverId: "server-1",
+      workspaceId: "workspace-1",
+      cwd: "/repo",
+      surface: "right-sidebar",
+    });
+    const state = setDiffModeOverrideInState(emptyState(), {
+      scopeKey: selectionScope,
+      override: {
+        serverId: "server-1",
+        cwd: "/repo",
+        selection: { kind: "turn", agentId: "agent-1" },
+      },
+    });
+    const beforePreferences = selectDiffModeOverride(state, selectionScope);
+    const afterPreferencesScope = buildCompareSelectionScopeKey({
+      serverId: "server-1",
+      workspaceId: "workspace-1",
+      cwd: "/repo",
+      surface: "right-sidebar",
+    });
+
+    expect(afterPreferencesScope).toBe(selectionScope);
+    expect(selectDiffModeOverride(state, afterPreferencesScope)).toBe(beforePreferences);
+    expect(
+      buildReviewDraftKey({
+        serverId: "server-1",
+        workspaceId: "workspace-1",
+        cwd: "/repo",
+        mode: "base",
+        baseRef: "release",
+        ignoreWhitespace: true,
+      }),
+    ).not.toBe(
+      buildReviewDraftKey({
+        serverId: "server-1",
+        workspaceId: "workspace-1",
+        cwd: "/repo",
+        mode: "base",
+        baseRef: "main",
+        ignoreWhitespace: false,
+      }),
+    );
+    expect(
+      resolveCompareSelection({ override: beforePreferences, hasUncommittedChanges: false }),
+    ).toEqual({ kind: "turn", agentId: "agent-1" });
+  });
+
   it("resolves to auto mode from the dirty state when no override exists", () => {
     expect(resolveCompareSelection({ override: undefined, hasUncommittedChanges: true })).toEqual({
       kind: "uncommitted",
@@ -341,6 +426,34 @@ describe("diff mode override", () => {
     ).toEqual({
       kind: "turn",
       agentId: "agent-at-selection",
+    });
+  });
+
+  it("resets a capture selection when its feature disappears", () => {
+    const scopeKey = "compare-selection:scope";
+    const state = setDiffModeOverrideInState(emptyState(), {
+      scopeKey,
+      override: {
+        serverId: "server-1",
+        cwd: "/repo",
+        selection: { kind: "turn", agentId: "agent-1" },
+      },
+    });
+
+    const next = resetUnsupportedCaptureSelectionInState(state, {
+      scopeKey,
+      serverId: "server-1",
+      cwd: "/repo",
+      hasUncommittedChanges: false,
+      checkpointsAvailable: true,
+      turnDiffsAvailable: false,
+    });
+
+    expect(next.diffModeOverrides[scopeKey]).toEqual({
+      serverId: "server-1",
+      cwd: "/repo",
+      selection: { kind: "base" },
+      isDirtyAtSelection: false,
     });
   });
 

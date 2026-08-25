@@ -126,6 +126,38 @@ export function resolveCompareSelection(input: {
   return deriveGitCompareSelection(hasUncommittedChanges);
 }
 
+export function resetUnsupportedCaptureSelectionInState(
+  state: ReviewDraftStoreState,
+  input: {
+    scopeKey: string;
+    serverId: string;
+    cwd: string;
+    hasUncommittedChanges: boolean;
+    checkpointsAvailable: boolean | null;
+    turnDiffsAvailable: boolean | null;
+  },
+): ReviewDraftStoreState {
+  const override = state.diffModeOverrides[input.scopeKey];
+  if (!override) {
+    return state;
+  }
+  const unsupported =
+    (override.selection.kind === "checkpoint" && input.checkpointsAvailable === false) ||
+    (override.selection.kind === "turn" && input.turnDiffsAvailable === false);
+  if (!unsupported) {
+    return state;
+  }
+  return setDiffModeOverrideInState(state, {
+    scopeKey: input.scopeKey,
+    override: {
+      serverId: input.serverId,
+      cwd: input.cwd,
+      selection: deriveGitCompareSelection(input.hasUncommittedChanges),
+      isDirtyAtSelection: input.hasUncommittedChanges,
+    },
+  });
+}
+
 export function addCommentToState(
   state: ReviewDraftStoreState,
   input: { key: string; comment: ReviewDraftComment },

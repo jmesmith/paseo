@@ -303,6 +303,34 @@ describe("workspace-layout-store helpers", () => {
     expect(getFocusedAgentId({ root, focusedPaneId: "main" }, "explorer")).toBeNull();
   });
 
+  it("does not use a background agent when a file tab is focused", () => {
+    const root = createPane({
+      id: "main",
+      tabIds: ["file-a", "agent-a"],
+      focusedTabId: "file-a",
+      targetsByTabId: {
+        "file-a": { kind: "file", path: "/repo/file-a.ts" },
+        "agent-a": { kind: "agent", agentId: "agent-a" },
+      },
+    });
+
+    expect(getFocusedAgentId({ root, focusedPaneId: "main" }, "explorer")).toBeNull();
+  });
+
+  it("does not use a background agent when a terminal tab is focused", () => {
+    const root = createPane({
+      id: "main",
+      tabIds: ["terminal-a", "agent-a"],
+      focusedTabId: "terminal-a",
+      targetsByTabId: {
+        "terminal-a": { kind: "terminal", terminalId: "terminal-a" },
+        "agent-a": { kind: "agent", agentId: "agent-a" },
+      },
+    });
+
+    expect(getFocusedAgentId({ root, focusedPaneId: "main" }, "explorer")).toBeNull();
+  });
+
   it("returns null when Changes is focused and two main panes contain agents", () => {
     const root: SplitNode = {
       kind: "group",
