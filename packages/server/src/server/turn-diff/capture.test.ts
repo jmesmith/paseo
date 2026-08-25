@@ -228,6 +228,77 @@ describe("turn diff capture", () => {
     expect(git(repo, ["show", `${afterRemoval.treeOid}:temporary.secret`])).toBe("secret");
   });
 
+  test("reseeds when core.excludesFile changes", async () => {
+    const firstExcludesFile = join(root, "first-excludes");
+    const secondExcludesFile = join(root, "second-excludes");
+    writeFileSync(firstExcludesFile, "*.first\n");
+    writeFileSync(secondExcludesFile, "*.second\n");
+    writeFileSync(join(repo, "ignored.first"), "first\n");
+    writeFileSync(join(repo, "ignored.second"), "second\n");
+    git(repo, ["config", "core.excludesFile", firstExcludesFile]);
+
+    const first = requireCapture(
+      await captureWorktree({
+        cwd: repo,
+        paseoHome,
+        serverId: "srv_test",
+        captureId: "first-excludes-file",
+        runtime: TEST_RUNTIME,
+      }),
+    );
+    expect(git(repo, ["ls-tree", "-r", "--name-only", first.treeOid]).split("\n")).toEqual([
+      "ignored.second",
+      "tracked.txt",
+    ]);
+
+    git(repo, ["config", "core.excludesFile", secondExcludesFile]);
+    const second = requireCapture(
+      await captureWorktree({
+        cwd: repo,
+        paseoHome,
+        serverId: "srv_test",
+        captureId: "second-excludes-file",
+        runtime: TEST_RUNTIME,
+      }),
+    );
+    expect(git(repo, ["ls-tree", "-r", "--name-only", second.treeOid]).split("\n")).toEqual([
+      "ignored.first",
+      "tracked.txt",
+    ]);
+  });
+
+  test("reseeds when a nested gitignore is added after the path list is cached", async () => {
+    const nestedDirectory = join(repo, "nested");
+    mkdirSync(nestedDirectory);
+    writeFileSync(join(nestedDirectory, "generated.txt"), "generated\n");
+    const beforeIgnore = requireCapture(
+      await captureWorktree({
+        cwd: repo,
+        paseoHome,
+        serverId: "srv_test",
+        captureId: "before-nested-ignore",
+        runtime: TEST_RUNTIME,
+      }),
+    );
+    expect(git(repo, ["show", `${beforeIgnore.treeOid}:nested/generated.txt`])).toBe("generated");
+
+    writeFileSync(join(nestedDirectory, ".gitignore"), "generated.txt\n");
+    const afterIgnore = requireCapture(
+      await captureWorktree({
+        cwd: repo,
+        paseoHome,
+        serverId: "srv_test",
+        captureId: "after-nested-ignore",
+        runtime: TEST_RUNTIME,
+      }),
+    );
+
+    expect(git(repo, ["ls-tree", "-r", "--name-only", afterIgnore.treeOid]).split("\n")).toEqual([
+      "nested/.gitignore",
+      "tracked.txt",
+    ]);
+  });
+
   test("reuses the capture index after HEAD changes", async () => {
     requireCapture(
       await captureWorktree({
@@ -266,7 +337,7 @@ describe("turn diff capture", () => {
       metrics.commands.filter(
         (command) => command.args[0] === "config" && command.args.includes("core.excludesFile"),
       ),
-    ).toEqual([]);
+    ).toHaveLength(1);
   });
 
   test("uses a read-tree seed for a split real index", async () => {

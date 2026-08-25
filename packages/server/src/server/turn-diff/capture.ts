@@ -81,6 +81,7 @@ interface CaptureTreeResult {
 interface IgnorePathState {
   gitignorePaths: string[];
   fingerprintPaths: string[];
+  coreExcludesFile: string | null;
   fingerprint: string;
 }
 
@@ -552,12 +553,18 @@ async function readCaptureIndexMetadata(indexPath: string): Promise<CaptureIndex
   }
 }
 
-async function statIgnorePaths(paths: string[]): Promise<{
+async function statIgnorePaths(
+  paths: string[],
+  coreExcludesFile: string | null,
+): Promise<{
   fingerprint: string;
   missingPaths: Set<string>;
 }> {
   const hash = createHash("sha256");
   const missingPaths = new Set<string>();
+  hash.update("core.excludesFile\0");
+  hash.update(coreExcludesFile ?? "<unset>");
+  hash.update("\0");
   for (const path of paths) {
     hash.update(path);
     hash.update("\0");
@@ -574,7 +581,23 @@ async function statIgnorePaths(paths: string[]): Promise<{
   return { fingerprint: hash.digest("hex"), missingPaths };
 }
 
-async function discoverIgnorePaths(input: CaptureTreeInput): Promise<IgnorePathState> {
+async function readCoreExcludesFile(input: CaptureTreeInput): Promise<string | null> {
+  const output = await runCaptureGit({
+    cwd: input.identity.worktreeRoot,
+    args: ["config", "--path", "--get", "core.excludesFile"],
+    attempt: input.attempt,
+    timing: input.timing,
+    runtime: input.runtime,
+    purpose: input.purpose,
+    acceptExitCodes: [0, 1],
+  });
+  return output || null;
+}
+
+async function discoverIgnorePaths(
+  input: CaptureTreeInput,
+  coreExcludesFile: string | null,
+): Promise<IgnorePathState> {
   const gitInput = {
     cwd: input.identity.worktreeRoot,
     attempt: input.attempt,
@@ -595,17 +618,12 @@ async function discoverIgnorePaths(input: CaptureTreeInput): Promise<IgnorePathS
       ":(glob)**/.gitignore",
     ],
   });
-  const excludesFileOutput = await runCaptureGit({
-    ...gitInput,
-    args: ["config", "--path", "--get", "core.excludesFile"],
-    acceptExitCodes: [0, 1],
-  });
   const gitignorePaths = Array.from(
     new Set(gitignoreOutput.split("\0").filter((path) => path.length > 0)),
   ).sort();
   let excludesPath: string | null = null;
-  if (excludesFileOutput) {
-    const expandedPath = expandTilde(excludesFileOutput);
+  if (coreExcludesFile) {
+    const expandedPath = expandTilde(coreExcludesFile);
     excludesPath = isAbsolute(expandedPath)
       ? expandedPath
       : resolve(input.identity.worktreeRoot, expandedPath);
@@ -615,25 +633,26 @@ async function discoverIgnorePaths(input: CaptureTreeInput): Promise<IgnorePathS
     join(input.identity.gitCommonDir, "info", "exclude"),
     ...(excludesPath ? [excludesPath] : []),
   ];
-  const { fingerprint } = await statIgnorePaths(paths);
-  return { gitignorePaths, fingerprintPaths: paths, fingerprint };
+  const { fingerprint } = await statIgnorePaths(paths, coreExcludesFile);
+  return { gitignorePaths, fingerprintPaths: paths, coreExcludesFile, fingerprint };
 }
 
 async function computeIgnoreFingerprint(input: CaptureTreeInput): Promise<IgnorePathState> {
   const cacheKey = worktreeIdentityKey(input.identity);
+  const coreExcludesFile = await readCoreExcludesFile(input);
   let state = ignorePathsByWorktree.get(cacheKey);
-  if (!state) {
-    state = await discoverIgnorePaths(input);
+  if (!state || state.coreExcludesFile !== coreExcludesFile) {
+    state = await discoverIgnorePaths(input, coreExcludesFile);
     ignorePathsByWorktree.set(cacheKey, state);
     return state;
   }
 
-  const checked = await statIgnorePaths(state.fingerprintPaths);
+  const checked = await statIgnorePaths(state.fingerprintPaths, coreExcludesFile);
   const missingGitignore = state.gitignorePaths.some((path) =>
     checked.missingPaths.has(resolve(input.identity.worktreeRoot, path)),
   );
   if (missingGitignore) {
-    state = await discoverIgnorePaths(input);
+    state = await discoverIgnorePaths(input, coreExcludesFile);
   } else {
     state = { ...state, fingerprint: checked.fingerprint };
   }
