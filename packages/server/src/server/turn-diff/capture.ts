@@ -389,14 +389,11 @@ async function resolveWorktreeIdentityBeforeDeadline(input: {
     runtime: input.runtime,
     purpose: input.purpose,
   };
-  const worktreeOutput = await runCaptureGit({
+  const identityOutput = await runCaptureGit({
     ...gitInput,
-    args: ["rev-parse", "--show-toplevel"],
+    args: ["rev-parse", "--show-toplevel", "--git-common-dir"],
   });
-  const commonDirOutput = await runCaptureGit({
-    ...gitInput,
-    args: ["rev-parse", "--git-common-dir"],
-  });
+  const [worktreeOutput = "", commonDirOutput = ""] = identityOutput.split("\n");
   const commonDir = resolveGitRevParsePath(input.cwd, commonDirOutput);
   if (!worktreeOutput || !commonDir) {
     throw new Error(`Unable to resolve Git worktree identity for ${input.cwd}`);
@@ -409,16 +406,16 @@ async function resolveWorktreeIdentityBeforeDeadline(input: {
 }
 
 export async function resolveWorktreeIdentity(cwd: string): Promise<WorktreeIdentity> {
-  const [worktree, commonDir] = await Promise.all([
-    runGitCommand(["rev-parse", "--show-toplevel"], { cwd }),
-    runGitCommand(["rev-parse", "--git-common-dir"], { cwd }),
-  ]);
-  const gitCommonDir = resolveGitRevParsePath(cwd, commonDir.stdout.trim());
-  if (!worktree.stdout.trim() || !gitCommonDir) {
+  const identity = await runGitCommand(["rev-parse", "--show-toplevel", "--git-common-dir"], {
+    cwd,
+  });
+  const [worktreeRootOutput = "", commonDirOutput = ""] = identity.stdout.trim().split("\n");
+  const gitCommonDir = resolveGitRevParsePath(cwd, commonDirOutput);
+  if (!worktreeRootOutput || !gitCommonDir) {
     throw new Error(`Unable to resolve Git worktree identity for ${cwd}`);
   }
   const [worktreeRoot, canonicalGitCommonDir] = await Promise.all([
-    realpath(resolve(worktree.stdout.trim())),
+    realpath(resolve(worktreeRootOutput)),
     realpath(gitCommonDir),
   ]);
   return { worktreeRoot, gitCommonDir: canonicalGitCommonDir };

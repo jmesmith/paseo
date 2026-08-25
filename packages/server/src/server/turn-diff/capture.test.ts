@@ -396,7 +396,7 @@ describe("turn diff capture", () => {
     const runtime: CaptureRuntime = {
       ...TEST_RUNTIME,
       runGit: async (args, options) => {
-        if (args[0] === "rev-parse" && args[1] === "--git-common-dir") {
+        if (args[0] === "rev-parse" && args.includes("--git-common-dir")) {
           commonDirCount += 1;
           if (commonDirCount === 2) secondIdentityResolved.resolve();
         }
@@ -432,7 +432,7 @@ describe("turn diff capture", () => {
     const runtime: CaptureRuntime = {
       ...TEST_RUNTIME,
       runGit: async (args, options) => {
-        if (args[0] === "rev-parse" && args[1] === "--git-common-dir" && blockerStarted.promise) {
+        if (args[0] === "rev-parse" && args.includes("--git-common-dir")) {
           commonDirAfterBlocker += 1;
           if (commonDirAfterBlocker === 2) nowIdentityResolved.resolve();
           if (commonDirAfterBlocker === 3) startIdentityResolved.resolve();
