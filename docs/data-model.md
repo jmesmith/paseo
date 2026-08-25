@@ -64,11 +64,10 @@ $PASEO_HOME/
 │   └── managed-processes/
 │       └── {recordId}.json              # Helper processes owned by Paseo; reconciled on daemon bootstrap
 ├── turn-diffs/
-│   ├── indexes/{repo-hash}/{worktree-hash}.index # Reusable alternate Git indexes
-│   ├── baselines/{repo-hash}/{worktree-hash}.json # Manual baseline slot per checkout
-│   ├── records/{agentId}/{turnRecordId}.json # Per-turn metadata
-│   ├── results/{agentId}/{turnRecordId}.json # Frozen structured terminal diff
-│   └── journal/{turnRecordId}.json       # Git-ref/JSON compound-operation journal
+│   ├── indexes/{git-common-hash}/{worktree-hash}.index # Reusable alternate Git index
+│   ├── indexes/{git-common-hash}/{worktree-hash}.index.metadata.json # Identity and ignore fingerprint
+│   ├── baselines/{git-common-hash}/{worktree-hash}.json # Manual baseline slot per worktree
+│   └── records/{agentId}/{turnRecordId}.json # Per-turn tree metadata
 └── push-tokens.json                     # Expo push notification tokens
 ```
 
@@ -491,31 +490,35 @@ than treating it as valid.
 
 ## 6. Turn Diff Store
 
-**Paths:** `$PASEO_HOME/turn-diffs/records/{agentId}/{turnRecordId}.json` and
-`$PASEO_HOME/turn-diffs/results/{agentId}/{turnRecordId}.json`
+**Paths:** `$PASEO_HOME/turn-diffs/records/{agentId}/{turnRecordId}.json`,
+`$PASEO_HOME/turn-diffs/baselines/{git-common-hash}/{worktree-hash}.json`, and
+`$PASEO_HOME/turn-diffs/indexes/{git-common-hash}/{worktree-hash}.index{,.metadata.json}`
 
-Each foreground turn gets a daemon UUID independent of the provider turn id. The record stores the
-agent id, nullable provider turn id, Git common directory and worktree root, start/completion
-timestamps, open-string outcome, nullable start tree, nullable relative frozen-result path, and the
-structured-diff size flag. Active captures keep a ref under
-`refs/paseo/{serverId}/captures/turn-{turnRecordId}`. Terminal records store the rendered
-`ParsedDiffFile[]` under `$PASEO_HOME` and release that ref, so archived or removed worktrees do not
-invalidate history.
+Each foreground turn gets a daemon UUID independent of the provider turn id. Its record stores the
+agent id, nullable provider turn id, Git common directory, worktree root, start and completion
+timestamps, open-string outcome, nullable start and end tree OIDs, and a nullable open-string
+capture failure reason. The trees are pinned in the Git common directory under
+`refs/paseo/{serverId}/turns/{agentId}/{turnRecordId}/{start|end}`. Diffs are recomputed from those
+trees; no rendered diff or journal is persisted.
 
-`journal/{turnRecordId}.json` records the phase, ref name, tree OID, record, and Git common
-directory before an operation crosses between atomic JSON files and Git refs. Bootstrap marks
-unfinished turns abandoned, completes terminal ref cleanup, removes partial frozen results, and
-prunes orphan turn refs only inside the current server's namespace. Manual-baseline refs and refs
-owned by another server id are outside that cleanup set.
+Write a capture ref before writing the JSON record that references it. Bootstrap removes refs in
+this server's namespace that have no record. A turn record whose start or end ref is missing or
+points at the wrong tree becomes `captureFailed`. Baseline replacement uses the same boundary: pin
+the new ref, replace the single baseline record, then release the old ref. Bootstrap removes a
+baseline record with an invalid ref and prunes baseline refs with no record. It never touches
+another server's namespace.
 
-Terminal records are retained for 30 days and capped at 20 per agent. Retention and agent hard
-delete remove the record, frozen result, journal, and turn ref. Agent and workspace archive keep
-the records.
+Terminal turn records are retained for 30 days and capped at 20 per agent. Retention and agent hard
+delete remove each record and both refs. Agent and workspace archive keep turn records and refs so
+History remains available. Replacing a baseline releases its previous ref; baseline history is not
+kept.
 
-Capturing a worktree hashes untracked, non-ignored files into the repository object database. Turn
-refs are released at terminal and Paseo does not run Git garbage collection, but the unreachable
-objects may remain until Git prunes them. Frozen result files contain rendered diff content; they
-do not contain a second worktree snapshot.
+The reusable index stays under `$PASEO_HOME`, outside the worktree. Capture writes tracked and
+untracked non-ignored content into the repository object database. Every live turn or baseline
+refresh captures a new ephemeral tree, so changed content can add a blob on every refresh. Start,
+end, and baseline refs pin their trees, including untracked content, until retention, hard delete,
+or baseline replacement releases them. Released and ephemeral objects remain until Git prunes
+them. Paseo does not run Git garbage collection.
 
 ---
 
@@ -555,7 +558,7 @@ These live in React Native `AsyncStorage` or browser `IndexedDB`, not on the dae
 Right-sidebar client state splits on whether it is determined by the directory or owned by the workspace (two workspaces can share one `cwd`). The split is enforced by the cache key, so changing a key changes the sharing semantics — see [architecture.md](architecture.md#right-sidebar-boundary-directory-backed-vs-workspace-owned) for the full table.
 
 - **Directory-backed** (shared by same-`cwd` workspaces): keyed by `(serverId, cwd)`. Git status/diff, GitHub PR status, PR timeline, file preview content. These are TanStack Query caches, not persisted stores.
-- **Workspace-owned** (independent per workspace): keyed by `workspaceId`, with `cwd` used only as a fallback when no `workspaceId` is present. Review draft comments (`@paseo:review-draft-store`), diff-mode overrides (in-memory), workspace composer attachments, and file-explorer nav/expand state. The `workspaceId` part of these keys is **opaque** — never parse it back into a path.
+- **Workspace-owned** (independent per workspace): keyed by `workspaceId`, with `cwd` used only as a fallback when no `workspaceId` is present. Review draft comments (`@paseo:review-draft-store`), Changes compare selections (in-memory), workspace composer attachments, and file-explorer nav/expand state. The `workspaceId` part of these keys is **opaque** — never parse it back into a path.
 
 ### Draft Store
 

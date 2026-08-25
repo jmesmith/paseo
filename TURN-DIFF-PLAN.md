@@ -32,7 +32,7 @@ Pin durable captures under `refs/paseo/{serverId}/` in the Git common directory:
 
 - `turns/{agentId}/{turnRecordId}/start`
 - `turns/{agentId}/{turnRecordId}/end`
-- `baselines/{worktreeHash}/{captureId}`
+- `baselines/{captureId}`
 
 Validate `serverId` as one Git ref component before constructing any name. Write a ref before its
 JSON record. Bootstrap prunes refs in this server's namespace that no record references and marks a
@@ -93,10 +93,10 @@ Each Changes surface stores one in-memory `ChangesCompareSelection` in the revie
 
 ```ts
 type ChangesCompareSelection =
-  | { mode: "uncommitted" }
-  | { mode: "base"; baseRef?: string }
-  | { mode: "checkpoint" }
-  | { mode: "turn"; agentId: string; turnId?: string };
+  | { kind: "uncommitted" }
+  | { kind: "base" }
+  | { kind: "checkpoint" }
+  | { kind: "turn"; agentId: string; turnId?: string };
 ```
 
 Dirty-state expiry applies only to `uncommitted` and `base`. When a reconnect removes a capture
@@ -158,9 +158,8 @@ Wire and client ownership lives in:
 - `packages/app/src/stores/workspace-layout-actions.ts`
 - `packages/app/src/i18n/resources/*.ts`
 
-Delete `turn-diff/results/`, `turn-diff/journal/`, frozen-result fields and tests,
-`withCaptureIndex`, capture-related `GIT_INDEX_FILE` diff plumbing, and
-`packages/app/src/git/compare-mode-store.ts` with its test.
+The branch contains no result store, journal, frozen-result fields, `withCaptureIndex`,
+capture-related `GIT_INDEX_FILE` diff plumbing, or compare-selection overlay store.
 
 ## Repository side effects
 
