@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect, useMemo, useRef, type ReactElement } from "react";
+import { useState, useCallback, useMemo, useRef, type ReactElement } from "react";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 import { TreeRail } from "@/components/tree-rail";
@@ -321,6 +321,7 @@ function useBaselineActions({
     ) === "pending";
   const actionContextKey = `${serverId}\u0000${cwd}\u0000${diffMode}`;
   const currentActionContextKey = useRef(actionContextKey);
+  currentActionContextKey.current = actionContextKey;
   const currentDiffMode = useRef(diffMode);
   currentDiffMode.current = diffMode;
   const [actionError, setActionError] = useState<{
@@ -328,10 +329,6 @@ function useBaselineActions({
     action: "set" | "clear";
     message: string;
   } | null>(null);
-  useEffect(() => {
-    currentActionContextKey.current = actionContextKey;
-    setActionError(null);
-  }, [actionContextKey]);
   const dismissActionError = useCallback(() => {
     setActionError(null);
   }, []);
@@ -339,14 +336,14 @@ function useBaselineActions({
     if (isSettingCheckpoint || isClearingCheckpoint) {
       return;
     }
-    const startedInContext = actionContextKey;
+    const startedInContext = `${actionContextKey}\u0000set`;
     setActionError(null);
     void (async () => {
       try {
         await runSetCheckpoint({ serverId, cwd });
         onBaselineSet();
       } catch (error) {
-        if (currentActionContextKey.current === startedInContext) {
+        if (`${currentActionContextKey.current}\u0000set` === startedInContext) {
           setActionError({
             contextKey: startedInContext,
             action: "set",
@@ -370,7 +367,7 @@ function useBaselineActions({
     if (isClearingCheckpoint || isSettingCheckpoint) {
       return;
     }
-    const startedInContext = actionContextKey;
+    const startedInContext = `${actionContextKey}\u0000clear`;
     setActionError(null);
     void (async () => {
       try {
@@ -379,7 +376,7 @@ function useBaselineActions({
           onBaselineCleared();
         }
       } catch (error) {
-        if (currentActionContextKey.current === startedInContext) {
+        if (`${currentActionContextKey.current}\u0000clear` === startedInContext) {
           setActionError({
             contextKey: startedInContext,
             action: "clear",
@@ -399,7 +396,10 @@ function useBaselineActions({
     serverId,
     t,
   ]);
-  const currentActionError = actionError?.contextKey === actionContextKey ? actionError : null;
+  const currentActionError =
+    actionError && actionError.contextKey === `${actionContextKey}\u0000${actionError.action}`
+      ? actionError
+      : null;
   return {
     isSettingCheckpoint,
     isClearingCheckpoint,
@@ -961,6 +961,9 @@ function computeEmptyMessage(
   if (diffMode === "turn") {
     if (noTurns) {
       return labels.noTurns;
+    }
+    if (hideWhitespace) {
+      return labels.hiddenWhitespace;
     }
     return turnState === "active" ? labels.activeTurn : labels.completedTurn;
   }

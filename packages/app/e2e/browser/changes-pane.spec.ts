@@ -1688,6 +1688,20 @@ test("Changes retries a failed set baseline from the in-panel error", async ({ p
   ).toContainText("Since baseline");
 });
 
+test("Changes dismisses a failed clear baseline", async ({ page }) => {
+  const workspace = await createWorkspaceWithCommittedDiff();
+  await failNextCheckpointClearRequest(page);
+  await openWorkspaceChangesSurface(page, workspace);
+
+  await setChangesBaseline(page);
+  await clearChangesBaseline(page);
+  await page.keyboard.press("Escape");
+  const retryError = page.getByTestId("changes-retry-error");
+  await expect(retryError).toContainText("Couldn't clear baseline.");
+  await retryError.getByRole("button", { name: "Dismiss" }).click();
+  await expect(retryError).toHaveCount(0);
+});
+
 test("Changes dismisses a failed set baseline", async ({ page }) => {
   const workspace = await createWorkspaceWithCommittedDiff();
   await failNextCheckpointCreateRequest(page);
@@ -1786,6 +1800,40 @@ test("Changes shows the completed Latest turn empty state", async ({ page }) => 
       .getByTestId("working-diff-panel")
       .filter({ visible: true })
       .getByText("This turn didn't change files", { exact: true }),
+  ).toBeVisible();
+});
+
+test("Changes shows the whitespace-hidden empty state for an active Latest turn", async ({
+  page,
+}) => {
+  await overrideTurnDiffResponse(page, { turnState: "active" });
+  await openAgentChangesSurface(page);
+  await selectLatestTurn(page);
+  await openChangesOptionsMenu(page);
+  await page.getByTestId("changes-toggle-whitespace").click();
+
+  await expect(
+    page
+      .getByTestId("working-diff-panel")
+      .filter({ visible: true })
+      .getByText("No visible changes after hiding whitespace", { exact: true }),
+  ).toBeVisible();
+});
+
+test("Changes shows the whitespace-hidden empty state for a completed Latest turn", async ({
+  page,
+}) => {
+  await overrideTurnDiffResponse(page, { turnState: "completed" });
+  await openAgentChangesSurface(page);
+  await selectLatestTurn(page);
+  await openChangesOptionsMenu(page);
+  await page.getByTestId("changes-toggle-whitespace").click();
+
+  await expect(
+    page
+      .getByTestId("working-diff-panel")
+      .filter({ visible: true })
+      .getByText("No visible changes after hiding whitespace", { exact: true }),
   ).toBeVisible();
 });
 
