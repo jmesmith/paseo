@@ -2,9 +2,7 @@ export type GitCompareMode = "uncommitted" | "base";
 export type CaptureCompareMode = "checkpoint" | "turn";
 export type ChangesCompareMode = GitCompareMode | CaptureCompareMode;
 
-export interface GitCompareSelection {
-  kind: GitCompareMode;
-}
+export type GitCompareSelection = { kind: "uncommitted" } | { kind: "base" };
 export type CaptureCompareSelection =
   | { kind: "checkpoint" }
   | { kind: "turn"; agentId: string; turnId?: string };
