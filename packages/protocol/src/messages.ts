@@ -1739,7 +1739,8 @@ const AgentTurnRecordSchema = z.object({
   // old apps when extended, and that direction cannot be gated post-ship.
   // Clients normalize unknown values.
   outcome: z.string(),
-  hasFrozenDiff: z.boolean(),
+  captureFailureReason: z.string().nullable(),
+  hasDiff: z.boolean(),
 });
 
 export const AgentTurnsListRequestMessageSchema = z.object({
@@ -3475,10 +3476,12 @@ export const ServerInfoStatusPayloadSchema = z
         agentProfiles: z.boolean().optional(),
         // COMPAT(agentConfigApply): added in v0.3.2, remove gate after 2027-02-11.
         agentConfigApply: z.boolean().optional(),
-        // COMPAT(checkoutCheckpoints): added in v0.5.2, remove gate after 2027-02-23.
+        // COMPAT(checkoutCheckpoints): added in v0.5.2, remove gate after 2027-02-24.
         checkoutCheckpoints: z.boolean().optional(),
-        // COMPAT(turnDiffs): added in v0.5.2, remove gate after 2027-02-23.
+        // COMPAT(turnDiffs): added in v0.5.2, remove gate after 2027-02-24.
         turnDiffs: z.boolean().optional(),
+        // COMPAT(turnDiffHistory): added in v0.5.2, remove gate after 2027-02-24.
+        turnDiffHistory: z.boolean().optional(),
       })
       .optional(),
   })
@@ -4977,7 +4980,7 @@ const CheckoutDiffSubscriptionPayloadSchema = z.object({
   error: CheckoutErrorSchema.nullable(),
   // COMPAT(diffTooLarge): added in v0.2.4, keep optional until the daemon floor is v0.2.4.
   diffTooLarge: z.boolean().optional(),
-  // COMPAT(turnDiffs): added in v0.5.2, remove gate after 2027-02-23.
+  // Turn outcomes are open strings and appear only for turn comparisons.
   turnState: z.string().optional(),
 });
 

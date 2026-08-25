@@ -1253,6 +1253,58 @@ test("lists the full agent prompt index", async () => {
   });
 });
 
+test("lists captured turns for an agent", async () => {
+  const logger = createMockLogger();
+  const mock = createMockTransport();
+  const client = new DaemonClient({
+    url: "ws://test",
+    clientId: "clsk_unit_test",
+    logger,
+    reconnect: { enabled: false },
+    transportFactory: () => mock.transport,
+  });
+  clients.push(client);
+
+  const connectPromise = client.connect();
+  mock.triggerOpen();
+  await connectPromise;
+
+  const responsePromise = client.listAgentTurns("agent-1", { requestId: "req-turns-1" });
+
+  expect(parseSentFrame(mock.sent[0])).toEqual({
+    type: "agent.turns.list.request",
+    requestId: "req-turns-1",
+    agentId: "agent-1",
+  });
+
+  mock.triggerMessage(
+    wrapSessionMessage({
+      type: "agent.turns.list.response",
+      payload: {
+        requestId: "req-turns-1",
+        agentId: "agent-1",
+        turns: [
+          {
+            turnRecordId: "turn-record-1",
+            turnId: "provider-turn-1",
+            startedAt: "2026-08-24T12:00:00.000Z",
+            completedAt: "2026-08-24T12:01:00.000Z",
+            outcome: "completed",
+            captureFailureReason: null,
+            hasDiff: true,
+          },
+        ],
+        error: null,
+      },
+    }),
+  );
+
+  await expect(responsePromise).resolves.toMatchObject({
+    agentId: "agent-1",
+    turns: [{ turnRecordId: "turn-record-1", hasDiff: true }],
+  });
+});
+
 test("honors explicit fetchAgents timeout below the session RPC default", async () => {
   useHeartbeatClock();
   const logger = createMockLogger();
@@ -3527,6 +3579,7 @@ test("getCheckoutDiff uses one-shot subscription protocol", async () => {
           cwd: "/tmp/project",
           files: [],
           error: null,
+          turnState: "completed",
           requestId: subscribeRequest.requestId,
         },
       },
@@ -3537,6 +3590,7 @@ test("getCheckoutDiff uses one-shot subscription protocol", async () => {
     cwd: "/tmp/project",
     files: [],
     error: null,
+    turnState: "completed",
     requestId: subscribeRequest.requestId,
   });
 

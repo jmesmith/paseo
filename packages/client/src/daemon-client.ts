@@ -30,6 +30,7 @@ import type {
   FileVersion,
   FileWriteResult,
   FetchAgentTimelineResponseMessage,
+  AgentTurnsListResponseMessage,
   AgentForkContextResponseMessage,
   GitSetupOptions,
   CheckoutStatusResponse,
@@ -391,6 +392,7 @@ export interface CreatePaseoWorktreeInput extends Pick<
 > {}
 
 type CheckoutStatusPayload = CheckoutStatusResponse["payload"];
+type AgentTurnsListPayload = AgentTurnsListResponseMessage["payload"];
 type SubscribeCheckoutDiffPayload = Extract<
   SessionOutboundMessage,
   { type: "subscribe_checkout_diff_response" }
@@ -2916,6 +2918,30 @@ export class DaemonClient {
     return payload;
   }
 
+  async listAgentTurns(
+    agentId: string,
+    options: { requestId?: string; timeout?: number } = {},
+  ): Promise<AgentTurnsListPayload> {
+    const requestId = this.createRequestId(options.requestId);
+    const message = SessionInboundMessageSchema.parse({
+      type: "agent.turns.list.request",
+      agentId,
+      requestId,
+    });
+    const payload = await this.sendRequest({
+      requestId,
+      message,
+      timeout: options.timeout,
+      options: { skipQueue: true },
+      select: (response) =>
+        response.type === "agent.turns.list.response" && response.payload.requestId === requestId
+          ? response.payload
+          : null,
+    });
+    if (payload.error) throw new Error(payload.error);
+    return payload;
+  }
+
   async listProviderSubagents(
     parentAgentId: string,
     options: { requestId?: string; timeout?: number } = {},
@@ -3721,6 +3747,7 @@ export class DaemonClient {
         files: payload.files,
         error: payload.error,
         diffTooLarge: payload.diffTooLarge,
+        turnState: payload.turnState,
         requestId: payload.requestId,
       };
     } finally {

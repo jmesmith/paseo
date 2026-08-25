@@ -415,7 +415,8 @@ describe("wire schema compatibility", () => {
             startedAt: "2026-08-23T00:00:00.000Z",
             completedAt: "2026-08-23T00:01:00.000Z",
             outcome: "completed",
-            hasFrozenDiff: true,
+            captureFailureReason: null,
+            hasDiff: true,
           },
           {
             turnRecordId: "record-2",
@@ -423,7 +424,8 @@ describe("wire schema compatibility", () => {
             startedAt: "2026-08-23T00:02:00.000Z",
             completedAt: null,
             outcome: "some-future-outcome",
-            hasFrozenDiff: false,
+            captureFailureReason: "timeout_queued",
+            hasDiff: false,
           },
         ],
         error: null,
@@ -437,9 +439,13 @@ describe("wire schema compatibility", () => {
     const parsed = ServerInfoStatusPayloadSchema.parse({
       status: "server_info",
       serverId: "server-1",
-      features: { checkoutCheckpoints: true, turnDiffs: true },
+      features: { checkoutCheckpoints: true, turnDiffs: true, turnDiffHistory: true },
     });
 
-    expect(parsed.features).toEqual({ checkoutCheckpoints: true, turnDiffs: true });
+    expect(parsed.features).toEqual({
+      checkoutCheckpoints: true,
+      turnDiffs: true,
+      turnDiffHistory: true,
+    });
   });
 });

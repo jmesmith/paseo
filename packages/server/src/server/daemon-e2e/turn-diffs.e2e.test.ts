@@ -125,7 +125,8 @@ describe("daemon turn diff RPC", () => {
             turnId: "fake-turn-0",
             completedAt: expect.any(String),
             outcome: "completed",
-            hasFrozenDiff: true,
+            captureFailureReason: null,
+            hasDiff: true,
           },
         ],
       });
