@@ -322,6 +322,7 @@ export class CheckoutSession {
         paseoHome: this.paseoHome,
         serverId: this.serverId,
         captureId: randomUUID(),
+        purpose: "baseline",
       });
       if (capture.status === "failed") {
         throw new Error(capture.error);

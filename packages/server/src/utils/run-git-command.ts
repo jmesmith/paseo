@@ -47,6 +47,7 @@ export function configureGitProcessPolicy(policy: GitProcessPolicy): void {
 export interface GitCommandOptions {
   cwd: string;
   signal?: AbortSignal;
+  onStart?: () => void;
   env?: ProcessEnvRecord;
   envOverlay?: ProcessEnvRecord;
   logger?: Pick<Logger, "trace">;
@@ -260,7 +261,9 @@ export function runGitCommand(
     pending: gitProcessScheduler.pendingCount,
   });
   const runtimeMetric = gitRuntimeMetrics.submit(getGitOperation(args));
+  let commandStarted = false;
   const startCommand = () => {
+    commandStarted = true;
     let releaseProcessSlot!: () => void;
     const exited = new Promise<void>((resolve) => {
       releaseProcessSlot = resolve;
@@ -277,6 +280,7 @@ export function runGitCommand(
       const command = formatGitCommand(args);
       const envOverlay = mergeEnvOverlays(options.env, options.envOverlay);
       const startedAt = Date.now();
+      options.onStart?.();
       beginGitCommandMetric(metricsState);
       const logger = typeof options.logger?.trace === "function" ? options.logger : undefined;
       const traceContext = logger
@@ -518,9 +522,38 @@ export function runGitCommand(
     });
     return { result: resultPromise, exited };
   };
-  const promise = gitProcessScheduler.run(startCommand, {
-    priority: gitCommandPriority.getStore() ?? "normal",
-  });
+  const promise = gitProcessScheduler
+    .run(startCommand, {
+      priority: gitCommandPriority.getStore() ?? "normal",
+      signal: options.signal,
+    })
+    .catch((error) => {
+      if (!commandStarted) {
+        const startedAtMs = Date.now();
+        startGitCommandTrace(commandTrace, {
+          active: gitProcessScheduler.activeCount,
+          pending: gitProcessScheduler.pendingCount,
+        });
+        gitRuntimeMetrics.start(runtimeMetric);
+        beginGitCommandMetric(metricsState);
+        finishGitCommandMetric(metricsState, {
+          args,
+          cwd: options.cwd,
+          startedAtMs,
+          durationMs: 0,
+          exitCode: null,
+          signal: null,
+          success: false,
+        });
+        gitRuntimeMetrics.finish(runtimeMetric, { success: false, timedOut: false });
+        settleGitCommandTrace(commandTrace, {
+          outcome: "spawn_error",
+          exitCode: null,
+          signal: null,
+        });
+      }
+      throw error;
+    });
   gitRuntimeMetrics.observeLimiter(
     gitProcessScheduler.activeCount,
     gitProcessScheduler.pendingCount,

@@ -1,12 +1,107 @@
 import { createHash } from "node:crypto";
-import { chmod, mkdir, realpath } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { chmod, copyFile, mkdir, readFile, readdir, realpath, rm, stat } from "node:fs/promises";
+import { dirname, isAbsolute, join, resolve } from "node:path";
+import { z } from "zod";
 import { resolveGitRevParsePath } from "../../utils/git-rev-parse-path.js";
-import { runGitCommand } from "../../utils/run-git-command.js";
+import { expandTilde } from "../../utils/path.js";
+import {
+  runGitCommand,
+  runWithGitCommandPriority,
+  type GitCommandOptions,
+  type GitCommandResult,
+} from "../../utils/run-git-command.js";
+import { writeJsonFileAtomic } from "../atomic-file.js";
 
 export const TURN_DIFF_CAPTURE_TIMEOUT_MS = 5_000;
 
-const captureTails = new Map<string, Promise<void>>();
+const CaptureIndexMetadataSchema = z.object({
+  ignoreFingerprint: z.string(),
+  gitCommonDir: z.string(),
+  worktreeRoot: z.string(),
+});
+
+type CaptureIndexMetadata = z.infer<typeof CaptureIndexMetadataSchema>;
+type CapturePurpose = "start" | "end" | "baseline";
+type CaptureLane = "foreground" | "now";
+
+interface CaptureQueueJob {
+  run: () => Promise<void>;
+  signal: AbortSignal;
+  abort: () => void;
+}
+
+interface CaptureQueue {
+  active: boolean;
+  foreground: CaptureQueueJob[];
+  now: CaptureQueueJob[];
+}
+
+interface CaptureExecutionState {
+  phase: "queued" | "running";
+}
+
+interface CaptureAttempt {
+  abortController: AbortController;
+  cancelDeadline: () => void;
+  execution: CaptureExecutionState;
+  startedAt: number;
+  timeoutMs: number;
+}
+
+interface CaptureTiming {
+  deadline: number;
+  timeoutMs: number;
+}
+
+interface CaptureGitInput {
+  cwd: string;
+  args: string[];
+  attempt: CaptureAttempt;
+  timing: CaptureTiming;
+  runtime: CaptureRuntime;
+  purpose: CapturePurpose | "now";
+  envOverlay?: Record<string, string>;
+  acceptExitCodes?: number[];
+}
+
+interface CaptureTreeInput {
+  identity: WorktreeIdentity;
+  paseoHome: string;
+  attempt: CaptureAttempt;
+  timing: CaptureTiming;
+  runtime: CaptureRuntime;
+  purpose: CapturePurpose | "now";
+}
+
+interface CaptureTreeResult {
+  treeOid: string;
+  indexPath: string;
+  captureCompletedAt: number;
+}
+
+interface CaptureDeadlineScheduler {
+  schedule(callback: () => void, delayMs: number): () => void;
+}
+
+export interface CaptureRuntime {
+  runGit: (args: string[], options: GitCommandOptions) => Promise<GitCommandResult>;
+  now: () => number;
+  deadlines: CaptureDeadlineScheduler;
+}
+
+const defaultCaptureRuntime: CaptureRuntime = {
+  runGit: runGitCommand,
+  now: Date.now,
+  deadlines: {
+    schedule(callback, delayMs) {
+      const handle = setTimeout(callback, delayMs);
+      return () => clearTimeout(handle);
+    },
+  },
+};
+
+const captureQueues = new Map<string, CaptureQueue>();
+const nowCaptures = new Map<string, Promise<EphemeralWorktreeCaptureResult>>();
 
 export interface CaptureContext {
   treeOid: string;
@@ -22,22 +117,42 @@ export interface WorktreeCapture extends CaptureContext {
   captureCompletedAt: number;
 }
 
+export interface EphemeralWorktreeCapture extends CaptureContext {
+  status: "captured";
+  gitCommonDir: string;
+  captureStartedAt: number;
+  captureCompletedAt: number;
+}
+
+export type CaptureFailureReason = "timeout_queued" | "timeout_running" | "git_error";
+
 export interface FailedWorktreeCapture {
   status: "failed";
+  reason: CaptureFailureReason;
   error: string;
   captureStartedAt: number;
   captureCompletedAt: number;
 }
 
 export type WorktreeCaptureResult = WorktreeCapture | FailedWorktreeCapture;
+export type EphemeralWorktreeCaptureResult = EphemeralWorktreeCapture | FailedWorktreeCapture;
 
 export interface CaptureWorktreeInput {
   cwd: string;
   paseoHome: string;
   serverId: string;
   captureId: string;
+  purpose?: CapturePurpose;
   timeoutMs?: number;
   onPhase?: (phase: WorktreeCapturePhase) => Promise<void>;
+  runtime?: CaptureRuntime;
+}
+
+export interface CaptureNowInput {
+  cwd: string;
+  paseoHome: string;
+  timeoutMs?: number;
+  runtime?: CaptureRuntime;
 }
 
 export interface WorktreeCapturePhase extends WorktreeIdentity {
@@ -51,30 +166,14 @@ export interface WorktreeIdentity {
   gitCommonDir: string;
 }
 
-interface CaptureTiming {
-  startedAt: number;
-  deadline: number;
-  timeoutMs: number;
-}
+class CaptureDeadlineError extends Error {
+  readonly reason: Exclude<CaptureFailureReason, "git_error">;
 
-interface CaptureGitInput {
-  cwd: string;
-  args: string[];
-  timing: CaptureTiming;
-  signal: AbortSignal;
-  envOverlay?: Record<string, string>;
-}
-
-interface CaptureBeforeDeadlineInput {
-  capture: CaptureWorktreeInput;
-  timing: CaptureTiming;
-  signal: AbortSignal;
-}
-
-class CaptureTimeoutError extends Error {
-  constructor(timeoutMs: number) {
-    super(`Turn diff capture timed out after ${timeoutMs}ms`);
-    this.name = "CaptureTimeoutError";
+  constructor(timeoutMs: number, phase: CaptureExecutionState["phase"]) {
+    const reason = phase === "queued" ? "timeout_queued" : "timeout_running";
+    super(`Turn diff capture timed out after ${timeoutMs}ms (${reason})`);
+    this.name = "CaptureDeadlineError";
+    this.reason = reason;
   }
 }
 
@@ -82,33 +181,188 @@ function hashPath(path: string): string {
   return createHash("sha256").update(path).digest("hex");
 }
 
-function getRemainingTimeout(deadlineMs: number, timeoutMs: number): number {
-  const remainingMs = deadlineMs - Date.now();
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function isMissingFile(error: unknown): boolean {
+  return error instanceof Error && "code" in error && error.code === "ENOENT";
+}
+
+async function pathExists(path: string): Promise<boolean> {
+  try {
+    await stat(path);
+    return true;
+  } catch (error) {
+    if (isMissingFile(error)) return false;
+    throw error;
+  }
+}
+
+function getRemainingTimeout(input: {
+  timing: CaptureTiming;
+  runtime: CaptureRuntime;
+  execution: CaptureExecutionState;
+}): number {
+  const remainingMs = input.timing.deadline - input.runtime.now();
   if (remainingMs <= 0) {
-    throw new CaptureTimeoutError(timeoutMs);
+    throw new CaptureDeadlineError(input.timing.timeoutMs, input.execution.phase);
   }
   return remainingMs;
 }
 
-async function runCaptureGit(input: CaptureGitInput): Promise<string> {
-  const command = await runGitCommand(input.args, {
-    cwd: input.cwd,
-    signal: input.signal,
-    timeout: getRemainingTimeout(input.timing.deadline, input.timing.timeoutMs),
-    ...(input.envOverlay ? { envOverlay: input.envOverlay } : {}),
-  });
-  return command.stdout.trim();
+function runCaptureGit(input: CaptureGitInput): Promise<string> {
+  const run = () =>
+    input.runtime
+      .runGit(input.args, {
+        cwd: input.cwd,
+        signal: input.attempt.abortController.signal,
+        timeout: getRemainingTimeout({
+          timing: input.timing,
+          runtime: input.runtime,
+          execution: input.attempt.execution,
+        }),
+        onStart: () => {
+          input.attempt.execution.phase = "running";
+        },
+        ...(input.envOverlay ? { envOverlay: input.envOverlay } : {}),
+        ...(input.acceptExitCodes ? { acceptExitCodes: input.acceptExitCodes } : {}),
+      })
+      .then((command) => command.stdout.trim());
+  return input.purpose === "start" ? runWithGitCommandPriority("high", run) : run();
 }
 
-async function resolveWorktreeIdentityBeforeDeadline(
-  input: Pick<CaptureGitInput, "cwd" | "timing" | "signal">,
-): Promise<WorktreeIdentity> {
+function createCaptureAttempt(input: {
+  timeoutMs: number;
+  runtime: CaptureRuntime;
+}): CaptureAttempt {
+  const startedAt = input.runtime.now();
+  const execution: CaptureExecutionState = { phase: "queued" };
+  const abortController = new AbortController();
+  const expire = () => {
+    abortController.abort(new CaptureDeadlineError(input.timeoutMs, execution.phase));
+  };
+  const cancelDeadline =
+    input.timeoutMs <= 0
+      ? () => undefined
+      : input.runtime.deadlines.schedule(expire, input.timeoutMs);
+  if (input.timeoutMs <= 0) expire();
+  return {
+    abortController,
+    cancelDeadline,
+    execution,
+    startedAt,
+    timeoutMs: input.timeoutMs,
+  };
+}
+
+function captureFailure(input: {
+  error: unknown;
+  attempt: CaptureAttempt;
+  runtime: CaptureRuntime;
+}): FailedWorktreeCapture {
+  const abortReason: unknown = input.attempt.abortController.signal.reason;
+  let deadlineError: CaptureDeadlineError | null = null;
+  if (input.error instanceof CaptureDeadlineError) {
+    deadlineError = input.error;
+  } else if (abortReason instanceof CaptureDeadlineError) {
+    deadlineError = abortReason;
+  }
+  return {
+    status: "failed",
+    reason: deadlineError?.reason ?? "git_error",
+    error: deadlineError?.message ?? errorMessage(input.error),
+    captureStartedAt: input.attempt.startedAt,
+    captureCompletedAt: input.runtime.now(),
+  };
+}
+
+function queueFor(worktreeRoot: string): CaptureQueue {
+  const existing = captureQueues.get(worktreeRoot);
+  if (existing) return existing;
+  const created: CaptureQueue = { active: false, foreground: [], now: [] };
+  captureQueues.set(worktreeRoot, created);
+  return created;
+}
+
+function removeQueueJob(queue: CaptureQueueJob[], job: CaptureQueueJob): void {
+  const index = queue.indexOf(job);
+  if (index >= 0) queue.splice(index, 1);
+}
+
+function drainCaptureQueue(worktreeRoot: string, queue: CaptureQueue): void {
+  if (queue.active) return;
+  const job = queue.foreground.shift() ?? queue.now.shift();
+  if (!job) {
+    captureQueues.delete(worktreeRoot);
+    return;
+  }
+  queue.active = true;
+  job.signal.removeEventListener("abort", job.abort);
+  void job.run().finally(() => {
+    queue.active = false;
+    drainCaptureQueue(worktreeRoot, queue);
+  });
+}
+
+function enqueueCapture<T>(input: {
+  worktreeRoot: string;
+  lane: CaptureLane;
+  signal: AbortSignal;
+  operation: () => Promise<T>;
+}): Promise<T> {
+  return new Promise((resolveJob, rejectJob) => {
+    const queue = queueFor(input.worktreeRoot);
+    const target = input.lane === "foreground" ? queue.foreground : queue.now;
+    const job: CaptureQueueJob = {
+      run: async () => {
+        try {
+          resolveJob(await input.operation());
+        } catch (error) {
+          rejectJob(error);
+        }
+      },
+      signal: input.signal,
+      abort: () => {
+        removeQueueJob(target, job);
+        const reason: unknown = input.signal.reason;
+        rejectJob(reason instanceof Error ? reason : new Error("Turn diff capture canceled"));
+      },
+    };
+    if (input.signal.aborted) {
+      job.abort();
+      return;
+    }
+    input.signal.addEventListener("abort", job.abort, { once: true });
+    target.push(job);
+    drainCaptureQueue(input.worktreeRoot, queue);
+  });
+}
+
+export function buildPaseoCaptureRefName(serverId: string, captureId: string): string {
+  return `refs/paseo/${serverId}/${captureId}`;
+}
+
+async function resolveWorktreeIdentityBeforeDeadline(input: {
+  cwd: string;
+  attempt: CaptureAttempt;
+  timing: CaptureTiming;
+  runtime: CaptureRuntime;
+  purpose: CapturePurpose | "now";
+}): Promise<WorktreeIdentity> {
+  const gitInput = {
+    cwd: input.cwd,
+    attempt: input.attempt,
+    timing: input.timing,
+    runtime: input.runtime,
+    purpose: input.purpose,
+  };
   const worktreeOutput = await runCaptureGit({
-    ...input,
+    ...gitInput,
     args: ["rev-parse", "--show-toplevel"],
   });
   const commonDirOutput = await runCaptureGit({
-    ...input,
+    ...gitInput,
     args: ["rev-parse", "--git-common-dir"],
   });
   const commonDir = resolveGitRevParsePath(input.cwd, commonDirOutput);
@@ -138,25 +392,6 @@ export async function resolveWorktreeIdentity(cwd: string): Promise<WorktreeIden
   return { worktreeRoot, gitCommonDir: canonicalGitCommonDir };
 }
 
-async function serializeCapture<T>(worktreeRoot: string, operation: () => Promise<T>): Promise<T> {
-  const previous = captureTails.get(worktreeRoot) ?? Promise.resolve();
-  let release!: () => void;
-  const current = new Promise<void>((resolveCurrent) => {
-    release = resolveCurrent;
-  });
-  const tail = previous.then(() => current);
-  captureTails.set(worktreeRoot, tail);
-  await previous;
-  try {
-    return await operation();
-  } finally {
-    release();
-    if (captureTails.get(worktreeRoot) === tail) {
-      captureTails.delete(worktreeRoot);
-    }
-  }
-}
-
 export function getCaptureIndexPath(input: {
   paseoHome: string;
   worktreeRoot: string;
@@ -171,20 +406,270 @@ export function getCaptureIndexPath(input: {
   );
 }
 
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+export async function listCaptureIndexIdentities(paseoHome: string): Promise<WorktreeIdentity[]> {
+  const indexesRoot = join(paseoHome, "turn-diffs", "indexes");
+  let gitDirectories: string[];
+  try {
+    gitDirectories = await readdir(indexesRoot);
+  } catch (error) {
+    if (isMissingFile(error)) return [];
+    throw error;
+  }
+
+  const identities = new Map<string, WorktreeIdentity>();
+  for (const gitDirectory of gitDirectories) {
+    const directory = join(indexesRoot, gitDirectory);
+    let entries: string[];
+    try {
+      entries = await readdir(directory);
+    } catch (error) {
+      if (isMissingFile(error)) continue;
+      throw error;
+    }
+    for (const entry of entries) {
+      if (!entry.endsWith(".index.metadata.json")) continue;
+      const indexPath = join(directory, entry.slice(0, -".metadata.json".length));
+      const metadata = await readCaptureIndexMetadata(indexPath);
+      if (!metadata) continue;
+      identities.set(`${metadata.gitCommonDir}\0${metadata.worktreeRoot}`, {
+        gitCommonDir: metadata.gitCommonDir,
+        worktreeRoot: metadata.worktreeRoot,
+      });
+    }
+  }
+  return Array.from(identities.values());
+}
+
+function captureIndexMetadataPath(indexPath: string): string {
+  return `${indexPath}.metadata.json`;
+}
+
+async function readCaptureIndexMetadata(indexPath: string): Promise<CaptureIndexMetadata | null> {
+  try {
+    const parsed = CaptureIndexMetadataSchema.safeParse(
+      JSON.parse(await readFile(captureIndexMetadataPath(indexPath), "utf8")),
+    );
+    return parsed.success ? parsed.data : null;
+  } catch (error) {
+    if (isMissingFile(error)) return null;
+    if (error instanceof SyntaxError) return null;
+    throw error;
+  }
+}
+
+async function readFingerprintFile(path: string): Promise<string> {
+  try {
+    return await readFile(path, "utf8");
+  } catch (error) {
+    if (isMissingFile(error)) return "<missing>";
+    throw error;
+  }
+}
+
+async function computeIgnoreFingerprint(input: CaptureTreeInput): Promise<string> {
+  const gitInput = {
+    cwd: input.identity.worktreeRoot,
+    attempt: input.attempt,
+    timing: input.timing,
+    runtime: input.runtime,
+    purpose: input.purpose,
+  };
+  const gitignoreOutput = await runCaptureGit({
+    ...gitInput,
+    args: [
+      "ls-files",
+      "-z",
+      "--cached",
+      "--others",
+      "--exclude-standard",
+      "--",
+      ".gitignore",
+      ":(glob)**/.gitignore",
+    ],
+  });
+  const excludesFileOutput = await runCaptureGit({
+    ...gitInput,
+    args: ["config", "--path", "--get", "core.excludesFile"],
+    acceptExitCodes: [0, 1],
+  });
+  const gitignorePaths = Array.from(
+    new Set(gitignoreOutput.split("\0").filter((path) => path.length > 0)),
+  ).sort();
+  let excludesPath: string | null = null;
+  if (excludesFileOutput) {
+    const expandedPath = expandTilde(excludesFileOutput);
+    excludesPath = isAbsolute(expandedPath)
+      ? expandedPath
+      : resolve(input.identity.worktreeRoot, expandedPath);
+  }
+  const paths = [
+    ...gitignorePaths.map((path) => resolve(input.identity.worktreeRoot, path)),
+    join(input.identity.gitCommonDir, "info", "exclude"),
+    ...(excludesPath ? [excludesPath] : []),
+  ];
+  const hash = createHash("sha256");
+  for (const path of paths) {
+    hash.update(path);
+    hash.update("\0");
+    hash.update(await readFingerprintFile(path));
+    hash.update("\0");
+  }
+  return hash.digest("hex");
+}
+
+async function resolveRealIndexPath(input: CaptureTreeInput): Promise<string | null> {
+  const output = await runCaptureGit({
+    cwd: input.identity.worktreeRoot,
+    args: ["rev-parse", "--git-path", "index"],
+    attempt: input.attempt,
+    timing: input.timing,
+    runtime: input.runtime,
+    purpose: input.purpose,
+  });
+  return resolveGitRevParsePath(input.identity.worktreeRoot, output);
+}
+
+async function mustFlattenRealIndex(
+  input: CaptureTreeInput,
+  realIndexPath: string,
+): Promise<boolean> {
+  const splitIndex = await runCaptureGit({
+    cwd: input.identity.worktreeRoot,
+    args: ["config", "--bool", "--get", "core.splitIndex"],
+    attempt: input.attempt,
+    timing: input.timing,
+    runtime: input.runtime,
+    purpose: input.purpose,
+    acceptExitCodes: [0, 1],
+  });
+  const entries = await readdir(dirname(realIndexPath));
+  return splitIndex === "true" || entries.some((entry) => entry.startsWith("sharedindex."));
+}
+
+async function seedCaptureIndex(input: CaptureTreeInput, indexPath: string): Promise<void> {
+  const envOverlay = { GIT_INDEX_FILE: indexPath, LC_ALL: "C" };
+  const realIndexPath = await resolveRealIndexPath(input);
+  const copyRealIndex =
+    realIndexPath !== null &&
+    (await pathExists(realIndexPath)) &&
+    !(await mustFlattenRealIndex(input, realIndexPath));
+  if (copyRealIndex && realIndexPath) {
+    await copyFile(realIndexPath, indexPath);
+    return;
+  }
+  const gitInput = {
+    cwd: input.identity.worktreeRoot,
+    attempt: input.attempt,
+    timing: input.timing,
+    runtime: input.runtime,
+    purpose: input.purpose,
+    envOverlay,
+  };
+  await runCaptureGit({ ...gitInput, args: ["read-tree", "--empty"] });
+  const head = await runCaptureGit({
+    ...gitInput,
+    args: ["rev-parse", "--verify", "--quiet", "HEAD"],
+    acceptExitCodes: [0, 1],
+  });
+  if (head) await runCaptureGit({ ...gitInput, args: ["read-tree", "HEAD"] });
+}
+
+async function invalidateCaptureIndex(indexPath: string): Promise<void> {
+  await Promise.all([
+    rm(indexPath, { force: true }),
+    rm(`${indexPath}.lock`, { force: true }),
+    rm(captureIndexMetadataPath(indexPath), { force: true }),
+  ]);
+}
+
+async function captureTree(input: CaptureTreeInput): Promise<CaptureTreeResult> {
+  const indexPath = getCaptureIndexPath({ paseoHome: input.paseoHome, ...input.identity });
+  const envOverlay = { GIT_INDEX_FILE: indexPath, LC_ALL: "C" };
+  try {
+    getRemainingTimeout({
+      timing: input.timing,
+      runtime: input.runtime,
+      execution: input.attempt.execution,
+    });
+    await mkdir(dirname(indexPath), { recursive: true, mode: 0o700 });
+    await rm(`${indexPath}.lock`, { force: true });
+    const ignoreFingerprint = await computeIgnoreFingerprint(input);
+    const metadata = await readCaptureIndexMetadata(indexPath);
+    const shouldSeed =
+      !(await pathExists(indexPath)) ||
+      metadata?.ignoreFingerprint !== ignoreFingerprint ||
+      metadata.gitCommonDir !== input.identity.gitCommonDir ||
+      metadata.worktreeRoot !== input.identity.worktreeRoot;
+    if (shouldSeed) await seedCaptureIndex(input, indexPath);
+    await runCaptureGit({
+      cwd: input.identity.worktreeRoot,
+      args: ["add", "-A"],
+      attempt: input.attempt,
+      timing: input.timing,
+      runtime: input.runtime,
+      purpose: input.purpose,
+      envOverlay,
+    });
+    const treeOid = await runCaptureGit({
+      cwd: input.identity.worktreeRoot,
+      args: ["write-tree"],
+      attempt: input.attempt,
+      timing: input.timing,
+      runtime: input.runtime,
+      purpose: input.purpose,
+      envOverlay,
+    });
+    await chmod(indexPath, 0o600);
+    await writeJsonFileAtomic(captureIndexMetadataPath(indexPath), {
+      ignoreFingerprint,
+      gitCommonDir: input.identity.gitCommonDir,
+      worktreeRoot: input.identity.worktreeRoot,
+    });
+    return { treeOid, indexPath, captureCompletedAt: input.runtime.now() };
+  } catch (error) {
+    await invalidateCaptureIndex(indexPath);
+    throw error;
+  }
+}
+
+async function waitForSharedNowCapture(
+  capture: Promise<EphemeralWorktreeCaptureResult>,
+  signal: AbortSignal,
+): Promise<EphemeralWorktreeCaptureResult> {
+  if (signal.aborted) throw signal.reason;
+  return new Promise((resolveCapture, rejectCapture) => {
+    const abort = () => rejectCapture(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+    void capture.then(
+      (result) => {
+        signal.removeEventListener("abort", abort);
+        resolveCapture(result);
+        return undefined;
+      },
+      (error) => {
+        signal.removeEventListener("abort", abort);
+        rejectCapture(error);
+        return undefined;
+      },
+    );
+  });
 }
 
 export function withCaptureIndex<T>(
   capture: CaptureContext,
   operation: () => Promise<T>,
 ): Promise<T> {
-  return serializeCapture(capture.worktreeRoot, async () => {
-    await runGitCommand(["read-tree", capture.treeOid], {
-      cwd: capture.worktreeRoot,
-      envOverlay: { GIT_INDEX_FILE: capture.indexPath, LC_ALL: "C" },
-    });
-    return operation();
+  return enqueueCapture({
+    worktreeRoot: capture.worktreeRoot,
+    lane: "now",
+    signal: new AbortController().signal,
+    operation: async () => {
+      await runGitCommand(["read-tree", capture.treeOid], {
+        cwd: capture.worktreeRoot,
+        envOverlay: { GIT_INDEX_FILE: capture.indexPath, LC_ALL: "C" },
+      });
+      return operation();
+    },
   });
 }
 
@@ -200,123 +685,135 @@ export async function releaseWorktreeCapture(
   await runGitCommand(args, { cwd: capture.gitCommonDir ?? capture.worktreeRoot });
 }
 
-async function captureBeforeDeadline(input: CaptureBeforeDeadlineInput): Promise<WorktreeCapture> {
-  const { capture, timing, signal } = input;
-  getRemainingTimeout(timing.deadline, timing.timeoutMs);
-  const identity = await resolveWorktreeIdentityBeforeDeadline({
-    cwd: capture.cwd,
-    timing,
-    signal,
-  });
-  const refName = `refs/paseo/${capture.serverId}/captures/${capture.captureId}`;
-  await capture.onPhase?.({
-    phase: "identity_resolved",
-    refName,
-    treeOid: null,
-    ...identity,
-  });
-  getRemainingTimeout(timing.deadline, timing.timeoutMs);
-  return serializeCapture(identity.worktreeRoot, async () => {
-    const indexPath = getCaptureIndexPath({ paseoHome: capture.paseoHome, ...identity });
-    const envOverlay = { GIT_INDEX_FILE: indexPath, LC_ALL: "C" };
-
-    getRemainingTimeout(timing.deadline, timing.timeoutMs);
-    await mkdir(dirname(indexPath), { recursive: true, mode: 0o700 });
-    await runCaptureGit({
-      cwd: identity.worktreeRoot,
-      args: ["read-tree", "--empty"],
+export async function captureWorktree(input: CaptureWorktreeInput): Promise<WorktreeCaptureResult> {
+  const runtime = input.runtime ?? defaultCaptureRuntime;
+  const timeoutMs = input.timeoutMs ?? TURN_DIFF_CAPTURE_TIMEOUT_MS;
+  const attempt = createCaptureAttempt({ timeoutMs, runtime });
+  const timing = { deadline: attempt.startedAt + timeoutMs, timeoutMs };
+  const purpose = input.purpose ?? "start";
+  try {
+    if (attempt.abortController.signal.aborted) throw attempt.abortController.signal.reason;
+    const refName = buildPaseoCaptureRefName(input.serverId, input.captureId);
+    const identity = await resolveWorktreeIdentityBeforeDeadline({
+      cwd: input.cwd,
+      attempt,
       timing,
-      signal,
-      envOverlay,
+      runtime,
+      purpose,
     });
-    const head = await runGitCommand(["rev-parse", "--verify", "--quiet", "HEAD"], {
-      cwd: identity.worktreeRoot,
-      signal,
-      timeout: getRemainingTimeout(timing.deadline, timing.timeoutMs),
-      acceptExitCodes: [0, 1],
-    });
-    if (head.exitCode === 0) {
-      await runCaptureGit({
-        cwd: identity.worktreeRoot,
-        args: ["read-tree", "HEAD"],
-        timing,
-        signal,
-        envOverlay,
-      });
-    }
-    await runCaptureGit({
-      cwd: identity.worktreeRoot,
-      args: ["add", "-A"],
-      timing,
-      signal,
-      envOverlay,
-    });
-    const treeOid = await runCaptureGit({
-      cwd: identity.worktreeRoot,
-      args: ["write-tree"],
-      timing,
-      signal,
-      envOverlay,
-    });
-    await capture.onPhase?.({
-      phase: "tree_written",
+    await input.onPhase?.({
+      phase: "identity_resolved",
       refName,
-      treeOid,
+      treeOid: null,
       ...identity,
     });
-    getRemainingTimeout(timing.deadline, timing.timeoutMs);
-    await runCaptureGit({
-      cwd: identity.worktreeRoot,
-      args: ["update-ref", refName, treeOid],
-      timing,
-      signal,
+    const tree = await enqueueCapture({
+      worktreeRoot: identity.worktreeRoot,
+      lane: "foreground",
+      signal: attempt.abortController.signal,
+      operation: async () => {
+        const capturedTree = await captureTree({
+          identity,
+          paseoHome: input.paseoHome,
+          attempt,
+          timing,
+          runtime,
+          purpose,
+        });
+        await input.onPhase?.({
+          phase: "tree_written",
+          refName,
+          treeOid: capturedTree.treeOid,
+          ...identity,
+        });
+        await runCaptureGit({
+          cwd: identity.worktreeRoot,
+          args: ["update-ref", refName, capturedTree.treeOid],
+          attempt,
+          timing,
+          runtime,
+          purpose,
+        });
+        return capturedTree;
+      },
     });
-    await chmod(indexPath, 0o600);
-
     return {
       status: "captured",
-      treeOid,
-      indexPath,
+      treeOid: tree.treeOid,
+      indexPath: tree.indexPath,
       refName,
       worktreeRoot: identity.worktreeRoot,
       gitCommonDir: identity.gitCommonDir,
-      captureStartedAt: timing.startedAt,
-      captureCompletedAt: Date.now(),
+      captureStartedAt: attempt.startedAt,
+      captureCompletedAt: tree.captureCompletedAt,
     };
-  });
+  } catch (error) {
+    return captureFailure({ error, attempt, runtime });
+  } finally {
+    attempt.cancelDeadline();
+  }
 }
 
-export async function captureWorktree(input: CaptureWorktreeInput): Promise<WorktreeCaptureResult> {
-  const startedAt = Date.now();
+export async function captureWorktreeNow(
+  input: CaptureNowInput,
+): Promise<EphemeralWorktreeCaptureResult> {
+  const runtime = input.runtime ?? defaultCaptureRuntime;
   const timeoutMs = input.timeoutMs ?? TURN_DIFF_CAPTURE_TIMEOUT_MS;
-  const timing = { startedAt, deadline: startedAt + timeoutMs, timeoutMs };
-  const abortController = new AbortController();
-  const timeoutError = new CaptureTimeoutError(timeoutMs);
-  let timeoutHandle: NodeJS.Timeout | null = null;
-  const timeout = new Promise<never>((_resolve, reject) => {
-    timeoutHandle = setTimeout(() => {
-      reject(timeoutError);
-      abortController.abort(timeoutError);
-    }, timeoutMs);
-  });
-
-  const capture = captureBeforeDeadline({ capture: input, timing, signal: abortController.signal });
-  // When the timeout wins the race, the aborted capture still rejects later;
-  // that late rejection must not surface as an unhandled rejection.
-  capture.catch(() => {});
-
+  const attempt = createCaptureAttempt({ timeoutMs, runtime });
+  const timing = { deadline: attempt.startedAt + timeoutMs, timeoutMs };
   try {
-    return await Promise.race([capture, timeout]);
-  } catch (error) {
-    return {
-      status: "failed",
-      error: errorMessage(error),
-      captureStartedAt: startedAt,
-      captureCompletedAt: Date.now(),
-    };
-  } finally {
-    if (timeoutHandle) {
-      clearTimeout(timeoutHandle);
+    if (attempt.abortController.signal.aborted) throw attempt.abortController.signal.reason;
+    const identity = await resolveWorktreeIdentityBeforeDeadline({
+      cwd: input.cwd,
+      attempt,
+      timing,
+      runtime,
+      purpose: "now",
+    });
+    const existing = nowCaptures.get(identity.worktreeRoot);
+    if (existing) {
+      return await waitForSharedNowCapture(existing, attempt.abortController.signal);
     }
+    const capture = (async (): Promise<EphemeralWorktreeCaptureResult> => {
+      try {
+        const tree = await enqueueCapture({
+          worktreeRoot: identity.worktreeRoot,
+          lane: "now",
+          signal: attempt.abortController.signal,
+          operation: () =>
+            captureTree({
+              identity,
+              paseoHome: input.paseoHome,
+              attempt,
+              timing,
+              runtime,
+              purpose: "now",
+            }),
+        });
+        return {
+          status: "captured",
+          treeOid: tree.treeOid,
+          indexPath: tree.indexPath,
+          worktreeRoot: identity.worktreeRoot,
+          gitCommonDir: identity.gitCommonDir,
+          captureStartedAt: attempt.startedAt,
+          captureCompletedAt: tree.captureCompletedAt,
+        };
+      } catch (error) {
+        return captureFailure({ error, attempt, runtime });
+      }
+    })();
+    nowCaptures.set(identity.worktreeRoot, capture);
+    try {
+      return await capture;
+    } finally {
+      if (nowCaptures.get(identity.worktreeRoot) === capture) {
+        nowCaptures.delete(identity.worktreeRoot);
+      }
+    }
+  } catch (error) {
+    return captureFailure({ error, attempt, runtime });
+  } finally {
+    attempt.cancelDeadline();
   }
 }
