@@ -175,6 +175,7 @@ describe("CheckoutSession manual baselines", () => {
     if (!subscribeResponse || subscribeResponse.type !== "subscribe_checkout_diff_response") {
       throw new Error("Expected checkout diff subscription response");
     }
+    expect(subscribeResponse.payload.baseTreeOid).toBe(createResponse.payload.treeOid);
     expect(
       subscribeResponse.payload.files.map((file) => ({
         path: file.path,
@@ -192,6 +193,104 @@ describe("CheckoutSession manual baselines", () => {
         deletions: 1,
       },
     ]);
+  });
+
+  test("binds a subscription to the requested baseline tree after replacement", async () => {
+    const path = join(repo, "race.txt");
+    writeFileSync(path, "baseline A\n");
+    await checkout.handleCheckpointCreateRequest({
+      type: "checkout.checkpoint.create.request",
+      cwd: repo,
+      requestId: "create-a",
+    });
+    const firstCreate = emitted[0];
+    if (!firstCreate || firstCreate.type !== "checkout.checkpoint.create.response") {
+      throw new Error("Expected first checkpoint create response");
+    }
+    if (!firstCreate.payload.treeOid) {
+      throw new Error("Expected first baseline tree");
+    }
+
+    await checkout.handleStatusRequest({
+      type: "checkout_status_request",
+      cwd: repo,
+      requestId: "status-a",
+    });
+    const status = emitted[1];
+    if (!status || status.type !== "checkout_status_response") {
+      throw new Error("Expected checkout status response");
+    }
+    expect(status.payload.checkpointBaseline?.treeOid).toBe(firstCreate.payload.treeOid);
+
+    writeFileSync(path, "baseline B\n");
+    await checkout.handleCheckpointCreateRequest({
+      type: "checkout.checkpoint.create.request",
+      cwd: repo,
+      requestId: "create-b",
+    });
+    const replacement = emitted[2];
+    if (!replacement || replacement.type !== "checkout.checkpoint.create.response") {
+      throw new Error("Expected replacement checkpoint create response");
+    }
+    expect(replacement.payload.treeOid).not.toBe(firstCreate.payload.treeOid);
+
+    writeFileSync(path, "worktree now\n");
+    emitted = [];
+    await checkout.handleSubscribeDiffRequest({
+      type: "subscribe_checkout_diff_request",
+      subscriptionId: "checkpoint-race",
+      cwd: repo,
+      compare: { mode: "checkpoint", treeOid: firstCreate.payload.treeOid },
+      requestId: "subscribe-a",
+    });
+
+    const response = emitted[0];
+    if (!response || response.type !== "subscribe_checkout_diff_response") {
+      throw new Error("Expected checkout diff subscription response");
+    }
+    expect(response.payload.baseTreeOid).toBe(firstCreate.payload.treeOid);
+    expect(response.payload.files).toHaveLength(1);
+    const file = response.payload.files[0];
+    if (!file) {
+      throw new Error("Expected one changed file");
+    }
+    expect(file.hunks).toHaveLength(1);
+    const hunk = file.hunks[0];
+    if (!hunk) {
+      throw new Error("Expected one diff hunk");
+    }
+    expect(hunk.lines.map((line) => [line.type, line.content])).toEqual([
+      ["header", "@@ -1 +1 @@"],
+      ["remove", "baseline A"],
+      ["add", "worktree now"],
+    ]);
+  });
+
+  test("returns a checkout error when the requested baseline tree does not exist", async () => {
+    const missingTreeOid = "f".repeat(40);
+    await checkout.handleSubscribeDiffRequest({
+      type: "subscribe_checkout_diff_request",
+      subscriptionId: "missing-tree",
+      cwd: repo,
+      compare: { mode: "checkpoint", treeOid: missingTreeOid },
+      requestId: "subscribe-missing-tree",
+    });
+
+    const response = emitted[0];
+    if (!response || response.type !== "subscribe_checkout_diff_response") {
+      throw new Error("Expected checkout diff subscription response");
+    }
+    expect(response.payload).toMatchObject({
+      subscriptionId: "missing-tree",
+      cwd: repo,
+      files: [],
+      error: {
+        code: "UNKNOWN",
+        message: expect.stringContaining(`cat-file -e ${missingTreeOid}^{tree}`),
+      },
+      requestId: "subscribe-missing-tree",
+    });
+    expect(response.payload.baseTreeOid).toBeUndefined();
   });
 
   test("returns a subscription error when no baseline exists", async () => {

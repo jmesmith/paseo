@@ -145,6 +145,11 @@ describe("CheckoutSession turn diffs", () => {
     if (!active || active.type !== "subscribe_checkout_diff_response") {
       throw new Error("Expected active turn diff response");
     }
+    const startTreeOid = git(repo, [
+      "rev-parse",
+      `refs/paseo/srv_test/turns/agent-1/${prepared.turnRecordId}/start`,
+    ]);
+    expect(active.payload.baseTreeOid).toBe(startTreeOid);
     expect(active.payload.turnState).toBe("active");
     expect(
       active.payload.files.map((file) => ({
@@ -176,6 +181,7 @@ describe("CheckoutSession turn diffs", () => {
     if (!terminal || terminal.type !== "checkout_diff_update") {
       throw new Error("Expected terminal turn diff update");
     }
+    expect(terminal.payload.baseTreeOid).toBe(startTreeOid);
     expect(terminal.payload.turnState).toBe("completed");
     expect(terminal.payload.files).toEqual(active.payload.files);
 
@@ -193,6 +199,7 @@ describe("CheckoutSession turn diffs", () => {
     if (!past || past.type !== "subscribe_checkout_diff_response") {
       throw new Error("Expected past turn diff response");
     }
+    expect(past.payload.baseTreeOid).toBe(startTreeOid);
     expect(past.payload.turnState).toBe("completed");
     expect(past.payload.files).toEqual(active.payload.files);
   });

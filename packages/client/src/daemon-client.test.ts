@@ -3705,7 +3705,7 @@ test("rejects unsupported checkpoint subscriptions before sending", async () => 
   expect(mock.sent).toEqual([]);
 });
 
-test("uses checkpoint tree identity locally without sending it to the daemon", async () => {
+test("sends checkpoint tree identity to the daemon", async () => {
   const mock = createMockTransport();
   const client = new DaemonClient({
     url: "ws://test",
@@ -3725,7 +3725,7 @@ test("uses checkpoint tree identity locally without sending it to the daemon", a
     { subscriptionId: "checkpoint-tree" },
   );
   const request = parseSentFrame(mock.sent[0]);
-  expect(request.compare).toEqual({ mode: "checkpoint" });
+  expect(request.compare).toEqual({ mode: "checkpoint", treeOid: "baseline-a" });
 
   mock.triggerMessage(
     wrapSessionMessage({
@@ -3735,12 +3735,17 @@ test("uses checkpoint tree identity locally without sending it to the daemon", a
         cwd: "/tmp/project",
         files: [],
         error: null,
+        baseTreeOid: "baseline-a",
         requestId: request.requestId,
       },
     }),
   );
 
-  await expect(responsePromise).resolves.toMatchObject({ cwd: "/tmp/project", files: [] });
+  await expect(responsePromise).resolves.toMatchObject({
+    cwd: "/tmp/project",
+    files: [],
+    baseTreeOid: "baseline-a",
+  });
 });
 
 test("getCheckoutDiff uses one-shot subscription protocol", async () => {
@@ -3781,6 +3786,7 @@ test("getCheckoutDiff uses one-shot subscription protocol", async () => {
           cwd: "/tmp/project",
           files: [],
           error: null,
+          baseTreeOid: "baseline-a",
           turnState: "completed",
           requestId: subscribeRequest.requestId,
         },
@@ -3792,6 +3798,7 @@ test("getCheckoutDiff uses one-shot subscription protocol", async () => {
     cwd: "/tmp/project",
     files: [],
     error: null,
+    baseTreeOid: "baseline-a",
     turnState: "completed",
     requestId: subscribeRequest.requestId,
   });

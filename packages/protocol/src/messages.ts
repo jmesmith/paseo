@@ -5013,6 +5013,8 @@ const CheckoutDiffSubscriptionPayloadSchema = z.object({
   error: CheckoutErrorSchema.nullable(),
   // COMPAT(diffTooLarge): added in v0.2.4, keep optional until the daemon floor is v0.2.4.
   diffTooLarge: z.boolean().optional(),
+  // The tree used as the left side of checkpoint and turn comparisons.
+  baseTreeOid: z.string().optional(),
   // Turn outcomes are open strings and appear only for turn comparisons.
   turnState: z.string().optional(),
 });

@@ -9,6 +9,7 @@ import {
   CheckoutCheckpointClearResponseSchema,
   CheckoutCheckpointCreateRequestSchema,
   CheckoutCheckpointCreateResponseSchema,
+  CheckoutDiffUpdateSchema,
   CheckoutStatusResponseSchema,
   ServerInfoStatusPayloadSchema,
   SessionInboundMessageSchema,
@@ -351,7 +352,7 @@ describe("wire schema compatibility", () => {
     ).toThrow();
   });
 
-  test("checkout diff subscriptions accept an optional open turn state", () => {
+  test("checkout diff subscriptions accept optional turn state and resolved base tree fields", () => {
     const active = SubscribeCheckoutDiffResponseSchema.parse({
       type: "subscribe_checkout_diff_response",
       payload: {
@@ -359,10 +360,12 @@ describe("wire schema compatibility", () => {
         cwd: "/repo",
         files: [],
         error: null,
+        baseTreeOid: "a".repeat(40),
         turnState: "active",
         requestId: "req-turn",
       },
     });
+    expect(active.payload.baseTreeOid).toBe("a".repeat(40));
     expect(active.payload.turnState).toBe("active");
 
     const future = SubscribeCheckoutDiffResponseSchema.parse({
@@ -377,6 +380,18 @@ describe("wire schema compatibility", () => {
       },
     });
     expect(future.payload.turnState).toBe("some-future-state");
+
+    const update = CheckoutDiffUpdateSchema.parse({
+      type: "checkout_diff_update",
+      payload: {
+        subscriptionId: "sub-checkpoint",
+        cwd: "/repo",
+        files: [],
+        error: null,
+        baseTreeOid: "b".repeat(40),
+      },
+    });
+    expect(update.payload.baseTreeOid).toBe("b".repeat(40));
   });
 
   test("checkpoint create request/response round-trip the envelope shape", () => {

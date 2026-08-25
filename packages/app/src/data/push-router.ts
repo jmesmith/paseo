@@ -445,6 +445,9 @@ function applyCheckoutDiffUpdate(input: {
       ...(input.message.payload.diffTooLarge !== undefined
         ? { diffTooLarge: input.message.payload.diffTooLarge }
         : {}),
+      ...(input.message.payload.baseTreeOid !== undefined
+        ? { baseTreeOid: input.message.payload.baseTreeOid }
+        : {}),
       ...(input.message.payload.turnState !== undefined
         ? { turnState: input.message.payload.turnState }
         : {}),
@@ -470,6 +473,9 @@ function applyCheckoutDiffSubscribeResponse(input: {
       error: input.message.payload.error,
       ...(input.message.payload.diffTooLarge !== undefined
         ? { diffTooLarge: input.message.payload.diffTooLarge }
+        : {}),
+      ...(input.message.payload.baseTreeOid !== undefined
+        ? { baseTreeOid: input.message.payload.baseTreeOid }
         : {}),
       ...(input.message.payload.turnState !== undefined
         ? { turnState: input.message.payload.turnState }
@@ -500,6 +506,15 @@ function setCheckoutDiffPayload(input: {
       route.serverId !== input.serverId ||
       route.subscriptionId !== input.subscriptionId
     ) {
+      continue;
+    }
+    const expectedBaseTreeOid =
+      route.compare.mode === "checkpoint" ? route.compare.treeOid : undefined;
+    const hasMismatchedBaseTree =
+      expectedBaseTreeOid !== undefined &&
+      input.payload.baseTreeOid !== undefined &&
+      input.payload.baseTreeOid !== expectedBaseTreeOid;
+    if (hasMismatchedBaseTree) {
       continue;
     }
     input.queryClient.setQueryData<CheckoutDiffCachePayload>(query.queryKey, input.payload);

@@ -403,6 +403,71 @@ describe("server data push router", () => {
     unmount();
   });
 
+  it("drops a checkpoint update resolved from a different baseline tree", () => {
+    const queryClient = new QueryClient();
+    const fake = createFakeClient();
+    const serverId = "server-1";
+    const cwd = "/repo";
+    const expectedTreeOid = "baseline-a";
+    const queryKey = checkoutDiffQueryKey(
+      serverId,
+      cwd,
+      "checkpoint",
+      undefined,
+      false,
+      undefined,
+      undefined,
+      expectedTreeOid,
+    );
+    const subscriptionId = `checkoutDiff:${JSON.stringify(queryKey)}`;
+    const observer = new QueryObserver(queryClient, {
+      queryKey,
+      queryFn: skipToken,
+      enabled: true,
+      gcTime: Infinity,
+      staleTime: Infinity,
+      meta: checkoutDiffPushRoute({
+        enabled: true,
+        serverId,
+        subscriptionId,
+        cwd,
+        compare: { mode: "checkpoint", treeOid: expectedTreeOid },
+      }),
+    });
+    const unsubscribeObserver = observer.subscribe(() => undefined);
+    const unmount = mountServerDataPushRouter({ client: fake.client, queryClient, serverId });
+
+    fake.emit({
+      type: "subscribe_checkout_diff_response",
+      payload: {
+        subscriptionId,
+        cwd,
+        files: [],
+        error: null,
+        baseTreeOid: expectedTreeOid,
+        requestId: "matching-response",
+      },
+    });
+    const matchingPayload = queryClient.getQueryData(queryKey);
+
+    fake.emit({
+      type: "checkout_diff_update",
+      payload: {
+        subscriptionId,
+        cwd,
+        files: [],
+        error: null,
+        diffTooLarge: true,
+        baseTreeOid: "baseline-b",
+      },
+    });
+
+    expect(queryClient.getQueryData(queryKey)).toEqual(matchingPayload);
+
+    unsubscribeObserver();
+    unmount();
+  });
+
   it("ignores malformed turn route metadata without an agent id", () => {
     const queryClient = new QueryClient();
     const fake = createFakeClient();

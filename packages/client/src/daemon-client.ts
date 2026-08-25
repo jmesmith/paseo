@@ -3769,7 +3769,12 @@ export class DaemonClient {
       };
     }
     if (compare.mode === "checkpoint") {
-      return ignoreWhitespace ? { mode: "checkpoint", ignoreWhitespace } : { mode: "checkpoint" };
+      const treeOid = compare.treeOid?.trim();
+      return {
+        mode: "checkpoint",
+        ...(treeOid ? { treeOid } : {}),
+        ...(ignoreWhitespace ? { ignoreWhitespace } : {}),
+      };
     }
     if (compare.mode === "turn") {
       const agentId = compare.agentId.trim();
@@ -3835,6 +3840,7 @@ export class DaemonClient {
         files: payload.files,
         error: payload.error,
         diffTooLarge: payload.diffTooLarge,
+        baseTreeOid: payload.baseTreeOid,
         turnState: payload.turnState,
         requestId: payload.requestId,
       };

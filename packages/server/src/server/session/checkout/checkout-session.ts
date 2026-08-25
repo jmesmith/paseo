@@ -25,7 +25,7 @@ import type {
   CheckoutDiffSubscription,
   CheckoutDiffSubscriptionRequest,
 } from "../../checkout-diff-manager.js";
-import { toCheckoutError } from "../../checkout-git-utils.js";
+import { READ_ONLY_GIT_ENV, toCheckoutError } from "../../checkout-git-utils.js";
 import {
   buildCheckoutPrStatusPayloadFromSnapshot,
   buildCheckoutStatusPayloadFromSnapshot,
@@ -152,6 +152,7 @@ interface TurnDiffSubscriptionSnapshot extends CheckoutDiffSnapshotPayload {
 }
 
 type TurnDiffCompare = Extract<SubscribeCheckoutDiffRequest["compare"], { mode: "turn" }>;
+type NonTurnDiffCompare = Exclude<SubscribeCheckoutDiffRequest["compare"], TurnDiffCompare>;
 
 /**
  * A client's checkout view, both sides: the read & live-stream side (status
@@ -603,6 +604,7 @@ export class CheckoutSession {
     const abort = new AbortController();
     const unsubscribe = () => abort.abort();
     this.diffSubscriptions.set(msg.subscriptionId, unsubscribe);
+    const baseTreeOid = compare.mode === "checkpoint" ? compare.startTreeOid : undefined;
 
     try {
       const subscription = await this.checkoutDiffManager.subscribe(
@@ -613,6 +615,7 @@ export class CheckoutSession {
             payload: {
               subscriptionId: msg.subscriptionId,
               ...snapshot,
+              ...(baseTreeOid ? { baseTreeOid } : {}),
             },
           });
         },
@@ -623,6 +626,7 @@ export class CheckoutSession {
         payload: {
           subscriptionId: msg.subscriptionId,
           ...subscription.initial,
+          ...(baseTreeOid ? { baseTreeOid } : {}),
           requestId: msg.requestId,
         },
       });
@@ -665,6 +669,7 @@ export class CheckoutSession {
             cwd,
             files: [],
             error: toCheckoutError(new Error(resolved.error)),
+            ...(resolved.record.startTree ? { baseTreeOid: resolved.record.startTree } : {}),
             turnState: resolved.record.outcome,
           };
         } else {
@@ -684,10 +689,14 @@ export class CheckoutSession {
             },
             (update) => {
               if (isClosed || generation !== refreshGeneration) return;
-              this.emitTurnDiffSnapshot(msg, { ...update, turnState }, false);
+              this.emitTurnDiffSnapshot(
+                msg,
+                { ...update, baseTreeOid: resolved.startTree, turnState },
+                false,
+              );
             },
           );
-          snapshot = { ...subscription.initial, turnState };
+          snapshot = { ...subscription.initial, baseTreeOid: resolved.startTree, turnState };
         }
       } catch (error) {
         snapshot = { cwd, files: [], error: toCheckoutError(error) };
@@ -757,7 +766,7 @@ export class CheckoutSession {
 
   private async resolveDiffCompare(
     cwd: string,
-    compare: SubscribeCheckoutDiffRequest["compare"],
+    compare: NonTurnDiffCompare,
   ): Promise<CheckoutDiffCompareInput> {
     if (compare.mode === "uncommitted") {
       return {
@@ -769,6 +778,19 @@ export class CheckoutSession {
       return {
         mode: "base",
         ...(compare.baseRef ? { baseRef: compare.baseRef } : {}),
+        ignoreWhitespace: compare.ignoreWhitespace === true,
+      };
+    }
+
+    if (compare.treeOid) {
+      const identity = await this.resolveBaselineIdentity(cwd);
+      await runGitCommand(
+        ["--git-dir", identity.gitCommonDir, "cat-file", "-e", `${compare.treeOid}^{tree}`],
+        { cwd: identity.gitCommonDir, envOverlay: READ_ONLY_GIT_ENV },
+      );
+      return {
+        mode: "checkpoint",
+        startTreeOid: compare.treeOid,
         ignoreWhitespace: compare.ignoreWhitespace === true,
       };
     }
