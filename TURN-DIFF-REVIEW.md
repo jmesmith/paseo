@@ -983,3 +983,253 @@ Every requested individual test file passed:
 
 The temporary warm-capture benchmark also passed its one p95 assertion before removal. Playwright
 was not run, as required. Final `npm run typecheck`, `npm run lint`, and `npm run format` all passed.
+
+## Round 3 — client/protocol review (Codex), after fix commits `5595876e5..ca2702532`
+
+All 8 app/protocol/client test files pass individually. Verified good: `DiffModeMenu` is the only
+control with gated entries and reasons; turn empty/error states render (`diff-pane.tsx:477`, `:821`,
+`:899`); query key carries mode/agent/turn (`query-keys.ts:24`); all 12 new i18n keys translated in
+all nine locales; Playwright frames parsed through protocol schemas (`changes-pane.spec.ts:40`,
+`:1976`); no raw DOM or forbidden pointer handlers; `listAgentTurns()` schema-typed and tested
+(`daemon-client.ts:2921`); `getCheckoutDiff()` preserves `turnState` (`daemon-client.ts:3734`);
+COMPAT dates consistent (`messages.ts:3479`); glossary Baseline in voice (`glossary.md:22`).
+
+Protocol answer: old app parses every new daemon→app message (only optional fields added at
+`messages.ts:4775`, `:4976`). Old daemon does NOT accept everything a new app sends — finding 2.
+
+### Findings
+
+1. **BLOCKER — infinite render loop on initial Changes render.** `review/store.ts:335` runs
+   `resolveCompareSelection` inside a Zustand 5 selector; with no override `review/state.ts:126`
+   allocates a new `{ kind }` object per snapshot read. React 19 requires stable `getSnapshot`
+   results → "maximum update depth". Fix: select `state.diffModeOverrides[scopeKey]`, resolve outside
+   the selector with stable singletons or `useMemo`; mounted regression test.
+2. **BLOCKER — reconnect resends unsupported capture modes to an old daemon.**
+   `daemon-client.ts:2443` resends every cached checkout-diff subscription; resubscribe at
+   `daemon-client.ts:6038` runs before the app sees the missing flags. Select Latest turn, reconnect
+   to a six-month-old daemon → `{ mode: "turn" }` rejected. Fix: capability-check at the client
+   send/resubscribe boundary using `lastServerInfoMessage`; downgrade tests for `turn` and
+   `checkpoint`.
+3. **BLOCKER — whitespace or base-ref change silently drops the capture selection.**
+   `use-working-diff.ts:108` builds `modeScopeKey` from the review-draft scope, which includes
+   `baseRef` and `ignoreWhitespace` (`review/store.ts:100`). Select Latest turn, toggle Hide
+   whitespace → no selection under the new key → panel shows derived Uncommitted/Committed. Fix: a
+   selection scope keyed only by server, workspace (cwd fallback), and surface; preference-change
+   tests; update the architecture row.
+4. **MAJOR — compare schema is not a discriminated union; `agentId` optional for every mode**
+   (`messages.ts:2046`), duplicated by hand in `daemon-client.ts:408` and `use-diff-query.ts:29`.
+   `{ mode: "turn" }` passes validation without an agent. Fix: `z.discriminatedUnion("mode", …)`,
+   `agentId` required on `turn`, legacy optional `baseRef` kept on existing modes; infer client/app
+   types from the schema.
+5. **MAJOR — Set baseline failure hidden behind `DiffTooLargeState`.** `diff-pane.tsx:899` renders
+   the large-diff state before checking the action error created at `:362`. Fix: action failure
+   takes precedence or renders outside the diff-content state machine; failure-while-large test.
+6. **MAJOR — docs promise baseline cleanup that does not exist.** `TURN-DIFF-PLAN.md:166` and
+   `data-model.md:516` say clear/retention/hard delete release baseline refs; `baseline.ts:36`
+   exposes only init/read/replace. A baseline pinning an untracked secret survives archive and
+   delete until replacement or bootstrap invalidation. Fix: implement the lifecycle or document the
+   real one.
+7. **MINOR — regression matrix incomplete.** Missing: `{ mode: "uncommitted", baseRef: "x" }` wire
+   case (`messages.wire-compat.test.ts:285`); reconnect test covers only `base`
+   (`daemon-client.test.ts:4234`); focus tests stop at browser (`workspace-layout-store.test.ts:292`)
+   — file and terminal absent; query-key test does not distinguish pinned turns
+   (`query-keys.test.ts:177`); no mounted feature-loss reset test.
+8. **MINOR — v3 "branch file inventory" omits changed files** (`actions-store.ts`, `push-router.ts`,
+   `workspace-layout-store.ts`, the spec, tests, docs). Fix: list them or define the section as an
+   ownership map.
+9. **MINOR — `use-working-diff.ts:100` subscribes to the whole `serverInfo` object** for two flags.
+   Fix: select the two primitives.
+
+VERDICT: REVISE (client/protocol half).
+
+## Round 3 — server review (Grok), after fix commits `5595876e5..ca2702532`
+
+All 14 server test files pass individually; typecheck and lint pass. Verified: `GIT_INDEX_FILE` /
+`withCaptureIndex` gone; no `results/` or journal; `.git/index` copy is consistent (git renames the
+index; the copy reads `index`, not `index.lock`; `add -A` restages anything one generation behind);
+per-worktree serialization, now-capture sharing, start-over-queued-now, split-index flatten,
+unmerged restage, and index-outside-worktree are all tested (`capture.test.ts`). Items 4, 8, 9, 10,
+12, 14 resolved; 1, 3, 11 partial (below).
+
+Warm capture p95 **FAIL**: 25 sequential `captureWorktreeNow` runs on a clone (4253 files): min
+101.9, median 106.9, **p95 114.5 ms**, max 117.0. Profile of one run: `ls-files` gitignore
+fingerprint 78 ms, `add -A` 33 ms, `write-tree` 20 ms, identity `rev-parse` 18 ms,
+`core.excludesFile` 14 ms. Index reuse itself is real (`capture.test.ts:219-247`).
+
+### Findings
+
+1. **BLOCKER — live and terminal diffs share one manager target.** `buildTargetKey` is
+   `(cwd, mode, startTreeOid, ignoreWhitespace)` and drops `targetTreeOid`
+   (`checkout-diff-manager.ts:199-206`); `computeCheckoutDiffSnapshot` now-captures whenever
+   `targetTreeOid` is missing (`:304-312`). `CheckoutDiffManager` is daemon-global. Phone and
+   desktop both subscribe to Latest turn → two listeners on one live target. On completion A
+   resubscribes with `targetTreeOid: endTree` (`checkout-session.ts:625-633`), `ensureTarget` returns
+   the live object, A shows `turnState: completed` while files keep tracking the worktree. A no-op
+   turn (start OID equals the previous end) collides History of N with Latest of N+1. Fix: key
+   `(cwd, mode, startTreeOid, targetTreeOid ?? "now", ignoreWhitespace)`.
+2. **MAJOR — failed start + successful end leaks an open record.** `createCaptureFailed` stores
+   `gitCommonDir: cwd`, `worktreeRoot: cwd` (`lifecycle.ts:86-92`); a real capture's `gitCommonDir`
+   is `$repo/.git`; `finishTurn` throws on identity mismatch (`store.ts:202-208`);
+   `captureTerminalTree` releases the end ref and leaves `completedAt: null`
+   (`lifecycle.ts:250-262`); retention skips open records (`store.ts:281`); restart rewrites to
+   `abandoned`. The timeout=0 test hides it because the end capture also fails. Production: start
+   times out in the git queue, turn completes, end capture succeeds → record never settles.
+3. **MAJOR — warm p95 over budget:** `computeIgnoreFingerprint` runs
+   `ls-files … ':(glob)**/.gitignore'` on every capture (`capture.ts:498-547,625`), 78 ms alone.
+   Keep the fingerprint in memory per worktree and invalidate from known ignore paths.
+4. **MINOR —** `checkout-git.tree.test.ts:9-59` proves only untracked-then-modified; add
+   created-after and deleted-after.
+5. **MINOR —** the 30-day half of `store.test.ts:205` never ages a record; only the 20-cap runs.
+6. **MINOR —** bootstrap prunes `refs/paseo/<serverId>/turns` and `.../baselines/` only
+   (`store.ts:316`, `baseline.ts:99-100`); orphans under the older `captures/` prefix stay in the
+   user's repo. Sweep `refs/paseo/<serverId>` and keep only refs a current record names.
+
+`steerOrReplaceActiveTurn` in the capture window returns `{ status: "inactive" }`
+(`agent-manager.ts:2480-2483`) because `activeForegroundTurnId` is still null: it neither steers nor
+replaces; a caller that treats `inactive` as "start a turn" then throws "already has an active run".
+`replaceAgentRun` works. The test at `lifecycle.test.ts:326-378` exercises the two primitives, not
+the combined API, and the comment's "normal busy-run policy" claim does not hold for it.
+
+Per-refresh cost: one now-capture (~107 ms median here) plus tree-to-tree; changed blobs land in the
+odb; the 150 ms debounce coalesces bursts but does not cap a steady save every 200 ms; an in-flight
+now-capture still delays the next start capture.
+
+VERDICT: REVISE (server half).
+
+## Round 3 — consolidation (Claude, coordinator)
+
+Both halves REVISE. No reviewer disputes the round-2 design; every finding is an implementation
+defect or a test gap. Decisions:
+
+- Baselines need a lifecycle. Add `checkout.checkpoint.clear.request/response` and a Clear
+  baseline action under the existing unreleased `checkoutCheckpoints` flag. Documented rule:
+  replacement, clear, or bootstrap reconciliation release a baseline; archive and hard delete do not.
+- `steerOrReplaceActiveTurn` must honor the capture window: a pending foreground run is busy, so the
+  combined API replaces (what `replaceAgentRun` already does) instead of returning `inactive`.
+- "Mounted regression test" for the selector means a pure referential-stability test
+  (`selector(state) === selector(state)`), since `docs/testing.md` forbids component mounting; the
+  Playwright spec covers the real initial render in CI.
+- Warm budget stays ≤ 100 ms p95 measured on the actual `captureWorktreeNow` path.
+
+### Required changes for the round-3 fix (ranked)
+
+1. [blocker] Manager target key `(cwd, mode, startTreeOid, targetTreeOid ?? "now", ignoreWhitespace)`;
+   test two subscribers where one completes.
+2. [blocker] Review-store selector returns a referentially stable selection; resolve outside the
+   selector; stability test.
+3. [blocker] Client resubscribe/send boundary drops capture-mode subscriptions the current
+   `server_info` does not support; downgrade tests for `turn` and `checkpoint`.
+4. [blocker] Compare-selection scope keyed by server + workspace (cwd fallback) + surface only;
+   preference-change tests; architecture row updated.
+5. [major] Failed-start records carry resolved identity when known; `startTree === null` finishes
+   without an end capture and without the identity check; production-ordering test (queued start
+   timeout → turn completes → end capture succeeds → record settles).
+6. [major] Ignore fingerprint cached per worktree and invalidated from known ignore paths; cache
+   worktree identity; re-measure 25 runs, p95 ≤ 100 ms.
+7. [major] `steerOrReplaceActiveTurn` replaces during the capture window; test via the combined API;
+   confirm the app's send-while-busy path.
+8. [major] `CheckoutDiffCompareSchema` → `z.discriminatedUnion("mode")`, `agentId` required on
+   `turn`, optional `baseRef` kept on `uncommitted`/`base`; delete hand-written duplicates
+   (`daemon-client.ts:408`, `use-diff-query.ts:29`) in favor of `z.infer`; wire-compat test for
+   `{ mode: "uncommitted", baseRef: "x" }`; regenerate zod-aot.
+9. [major] Set baseline failure renders above `DiffTooLargeState`; failure-while-large test.
+10. [major] Baseline clear RPC + action + release, per the decision above; docs updated.
+11. [minor] Bootstrap sweeps all of `refs/paseo/<serverId>/`, keeping only refs named by current
+    records or the baseline.
+12. [minor] Tests: created-after and deleted-after tree-to-tree; 30-day aging; file and terminal
+    focused-tab binding; pinned-turn query-key differentiation; feature-loss reset.
+13. [minor] `use-working-diff.ts` selects the two flag primitives, not `serverInfo`.
+14. [docs] Plan v3: inventory section becomes an ownership map or lists every changed file;
+    baseline lifecycle text; `data-model.md` baseline text.
+
+## Round 3 — response (Codex fixer)
+
+All 14 required changes are implemented. No item needed pushback.
+
+1. `b4b6431c9` adds `targetTreeOid ?? "now"` to the manager target key without using an
+   ephemeral now-tree OID. `checkout-diff-manager.tree.test.ts` proves two live listeners share a
+   target, then a terminal resubscription gets a distinct fixed-tree target and never now-captures.
+2. `5a999ae01` makes the Zustand selector read only the raw override, resolves outside the selector,
+   and uses singleton derived git selections. `review/store.test.ts` checks repeated reads and an
+   unrelated draft update preserve the selected reference.
+3. `4f661655f` checks `lastServerInfoMessage` at both subscribe and reconnect boundaries. Unsupported
+   turn/checkpoint subscriptions fail before an outbound send; reconnect drops cached unsupported
+   subscriptions. `daemon-client.test.ts` covers both downgrade paths.
+4. `5a999ae01` adds `buildCompareSelectionScopeKey`, keyed by server, workspace id (cwd fallback),
+   and surface only. Tests keep Latest turn selected across whitespace and base-ref changes.
+   `1c9f45896` updates the right-sidebar ownership row in `docs/architecture.md`.
+5. `02a736002` carries the resolved worktree identity into failed starts. A record with no start
+   tree settles directly with `completedAt`, no end capture, and no identity check. The lifecycle
+   test follows queued start timeout → prompt start → completion and proves retention removes the
+   terminal `captureFailed` record.
+6. `4d2bf7b63` caches worktree identity and the known ignore-path set per worktree. Warm checks stat
+   known `.gitignore` paths, `info/exclude`, and `core.excludesFile`; verbose `add -A` output and
+   missing known paths trigger rediscovery. Tests cover reuse, new/removed ignore files, and
+   concurrent identity resolution.
+7. `ad51ef6bd` treats `runs.hasRun(agentId)` as busy while foreground capture admission is pending,
+   so `steerOrReplaceActiveTurn` replaces through the combined API. The app path is
+   `dispatchComposerAgentMessage(... activeTurnBehavior: "steer")`; `agent-prompt.ts` routes it to
+   `steerOrReplaceActiveTurn`, so the capture window cannot fall through to a second start.
+8. `4f661655f` changes `CheckoutDiffCompareSchema` to a discriminated union, requires turn
+   `agentId`, preserves optional uncommitted/base `baseRef`, and derives the client type with
+   `z.infer`. `5a999ae01` derives the app query type from the same schema. Wire tests retain the
+   legacy uncommitted payload and reject a turn without `agentId`; zod-aot regeneration ran through
+   build/typecheck.
+9. `0494d69df` renders the retry/dismiss action failure before `DiffTooLargeState`. The browser spec
+   covers a failed Set baseline while a large Latest-turn diff is active.
+10. `afc711329` adds and registers `checkout.checkpoint.clear.request/response`, the session handler,
+    ref release after record removal, the client method, and protocol/server/client tests.
+    `0494d69df` adds the gated Clear baseline menu action, pending state, retry/dismiss failure,
+    derived-mode reset, and all nine locale translations. `1c9f45896` documents the lifecycle and
+    wire inventory.
+11. `488c9dd89` replaces prefix-specific pruning with one sweep of
+    `refs/paseo/<serverId>/`, retaining only refs named by current turn or baseline records. Tests
+    cover old `captures/`, future prefixes, preserved live refs, and another server's namespace.
+12. `9b8300198` covers created-after, deleted-after, and modified tree-to-tree files.
+    `488c9dd89` adds a genuinely 30-day-aged retention record. `5a999ae01` adds file/terminal focus,
+    pinned-turn query-key, and feature-loss reset coverage.
+13. `5a999ae01` replaces the whole-`serverInfo` subscription in `use-working-diff.ts` with separate
+    primitive `checkoutCheckpoints` and `turnDiffs` selectors.
+14. `1c9f45896` defines the plan section as an ownership map, corrects the manager key and compare
+    schema, adds the clear RPC, and states the baseline lifecycle in `TURN-DIFF-PLAN.md` and
+    `docs/data-model.md`: replacement, explicit clear, and bootstrap reconciliation release;
+    archive and hard delete do not.
+
+### Warm capture measurement
+
+Measured the real `captureWorktreeNow` path on a `git clone --no-hardlinks` of this repository under
+`/tmp`, after one warm-up and with a small tracked edit before each of 25 sequential captures:
+
+- min: 47.851 ms
+- median: 52.317 ms
+- p95: 62.246 ms
+- max: 106.242 ms
+
+The p95 is below the 100 ms budget. The scratch clone was removed and its path verified absent.
+
+### Verification
+
+Every changed Vitest file ran individually with `--bail=1` and redirected output:
+
+- `packages/server/src/server/checkout-diff-manager.tree.test.ts` — PASS (2)
+- `packages/server/src/server/turn-diff/lifecycle.test.ts` — PASS (12)
+- `packages/server/src/server/turn-diff/capture.test.ts` — PASS (12)
+- `packages/server/src/server/turn-diff/baseline.test.ts` — PASS (5)
+- `packages/server/src/server/turn-diff/store.test.ts` — PASS (6)
+- `packages/server/src/utils/checkout-git.tree.test.ts` — PASS (1)
+- `packages/server/src/server/session/checkout/checkout-session.checkpoint.test.ts` — PASS (7)
+- `packages/client/src/daemon-client.test.ts` — PASS (121)
+- `packages/protocol/src/messages.wire-compat.test.ts` — PASS (14)
+- `packages/app/src/review/store.test.ts` — PASS (20)
+- `packages/app/src/git/compare-mode.test.ts` — PASS (7)
+- `packages/app/src/git/query-keys.test.ts` — PASS (5)
+- `packages/app/src/stores/workspace-layout-store.test.ts` — PASS (121)
+- `packages/app/src/git/actions-store.test.ts` — PASS (14)
+- `packages/app/src/i18n/resources.test.ts` — PASS (35)
+- `packages/server/src/server/daemon-e2e/turn-diffs.e2e.test.ts` — PASS (1)
+
+The final required daemon E2E and wire-compat files both passed. Playwright was not run, as
+required; `packages/app/e2e/browser/changes-pane.spec.ts` compiles through the repository
+typecheck. Final `npm run typecheck`, `npm run lint`, and `npm run format` passed. No
+`PASEO_GIT_*` variables were set, the main daemon and `.dev/paseo-home` were untouched, and nothing
+was pushed.
