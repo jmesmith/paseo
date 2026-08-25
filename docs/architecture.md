@@ -348,13 +348,13 @@ Two workspaces can share the same `cwd` (e.g. a `directory` workspace and a `loc
 
 | State                        | Key builder / store                                | Source                                                        |
 | ---------------------------- | -------------------------------------------------- | ------------------------------------------------------------- |
-| Review draft comments        | `buildReviewDraftKey` / `buildReviewDraftScopeKey` | `packages/app/src/review/store.ts`                            |
-| Changes compare selection    | review-draft scope key (in-memory)                 | `packages/app/src/review/state.ts`                            |
+| Review draft comments        | `buildReviewDraftKey`                              | `packages/app/src/review/store.ts`                            |
+| Changes compare selection    | `buildCompareSelectionScopeKey` (in-memory)        | `packages/app/src/review/store.ts`                            |
 | Composer attachments         | `buildWorkspaceAttachmentScopeKey`                 | `packages/app/src/attachments/workspace-attachments-store.ts` |
 | File explorer nav/open state | `fileExplorer` map keyed `workspace:{workspaceId}` | `packages/app/src/hooks/use-file-explorer-actions.ts`         |
 | File explorer expanded paths | `expandedPathsByWorkspace[workspaceStateKey]`      | `packages/app/src/stores/panel-store/state.ts`                |
 
-`diff-pane.tsx` is the canonical wiring site: it passes `{ serverId, cwd }` plus the complete compare selector to the git queries and `{ serverId, workspaceId, cwd }` to the draft/selection/attachment scope keys. A turn selection carries an agent id and optional turn id into the directory-backed content key; two surfaces share a cached diff only when they selected the same trees.
+`diff-pane.tsx` is the canonical wiring site: it passes `{ serverId, cwd }` plus the complete compare selector to the git queries and `{ serverId, workspaceId, cwd }` to the draft/selection/attachment scope keys. The selection key also includes surface identity; base ref and whitespace preferences do not change it. A turn selection carries an agent id and optional turn id into the directory-backed content key; two surfaces share a cached diff only when they selected the same trees.
 
 **Do not "fix" the sharing away.** Re-keying a directory-backed query by `workspaceId` makes same-`cwd` workspaces diverge (two windows onto the same git tree showing different diffs). Re-keying owned state (drafts, expanded paths) by `cwd` makes them leak between distinct workspaces on the same folder. The `workspaceId`-keyed builders carry a `// workspaceId is opaque; do not parse this key back into a path.` comment — the opaque-id fallback to `cwd` exists only for old payloads without a `workspaceId`, not as a content-sharing mechanism.
 

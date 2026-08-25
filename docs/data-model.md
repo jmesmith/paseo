@@ -502,23 +502,27 @@ capture failure reason. The trees are pinned in the Git common directory under
 trees; no rendered diff or journal is persisted.
 
 Write a capture ref before writing the JSON record that references it. Bootstrap removes refs in
-this server's namespace that have no record. A turn record whose start or end ref is missing or
-points at the wrong tree becomes `captureFailed`. Baseline replacement uses the same boundary: pin
-the new ref, replace the single baseline record, then release the old ref. Bootstrap removes a
-baseline record with an invalid ref and prunes baseline refs with no record. It never touches
-another server's namespace.
+this server's namespace that no current turn or baseline record names, regardless of the ref's
+subdirectory. A turn record whose start or end ref is missing or points at the wrong tree becomes
+`captureFailed`. Baseline replacement uses the same boundary: pin the new ref, replace the single
+baseline record, then release the old ref. Clear removes the baseline record before releasing its
+ref. Bootstrap removes a baseline record with an invalid ref and releases any ref left by an
+interrupted replacement or clear. It never touches another server's namespace.
 
 Terminal turn records are retained for 30 days and capped at 20 per agent. Retention and agent hard
 delete remove each record and both refs. Agent and workspace archive keep turn records and refs so
 History remains available. Replacing a baseline releases its previous ref; baseline history is not
-kept.
+kept. Explicit clear and bootstrap reconciliation also release baseline refs. Agent/workspace
+archive and agent hard delete do not clear a baseline because the baseline belongs to the worktree.
 
 The reusable index stays under `$PASEO_HOME`, outside the worktree. Capture writes tracked and
 untracked non-ignored content into the repository object database. Every live turn or baseline
 refresh captures a new ephemeral tree, so changed content can add a blob on every refresh. Start,
 end, and baseline refs pin their trees, including untracked content, until retention, hard delete,
-or baseline replacement releases them. Released and ephemeral objects remain until Git prunes
-them. Paseo does not run Git garbage collection.
+or the applicable baseline lifecycle releases them. Retention and hard delete apply only to turn
+refs. Baseline refs are released by replacement, explicit clear, or bootstrap reconciliation.
+Released and ephemeral objects remain until Git prunes them. Paseo does not run Git garbage
+collection.
 
 ---
 
@@ -558,7 +562,7 @@ These live in React Native `AsyncStorage` or browser `IndexedDB`, not on the dae
 Right-sidebar client state splits on whether it is determined by the directory or owned by the workspace (two workspaces can share one `cwd`). The split is enforced by the cache key, so changing a key changes the sharing semantics — see [architecture.md](architecture.md#right-sidebar-boundary-directory-backed-vs-workspace-owned) for the full table.
 
 - **Directory-backed** (shared by same-`cwd` workspaces): keyed by `(serverId, cwd)`. Git status/diff, GitHub PR status, PR timeline, file preview content. These are TanStack Query caches, not persisted stores.
-- **Workspace-owned** (independent per workspace): keyed by `workspaceId`, with `cwd` used only as a fallback when no `workspaceId` is present. Review draft comments (`@paseo:review-draft-store`), Changes compare selections (in-memory), workspace composer attachments, and file-explorer nav/expand state. The `workspaceId` part of these keys is **opaque** — never parse it back into a path.
+- **Workspace-owned** (independent per workspace): keyed by `workspaceId`, with `cwd` used only as a fallback when no `workspaceId` is present. Review draft comments (`@paseo:review-draft-store`), Changes compare selections (in-memory and additionally keyed by surface, independent of base ref and whitespace preferences), workspace composer attachments, and file-explorer nav/expand state. The `workspaceId` part of these keys is **opaque** — never parse it back into a path.
 
 ### Draft Store
 

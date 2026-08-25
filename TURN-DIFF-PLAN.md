@@ -53,7 +53,8 @@ diffing, pass `GIT_INDEX_FILE` into `checkout-git.ts`, or store rendered `Parsed
 
 The existing checkout-diff subscription keeps ownership of watches, debounce, fingerprint dedup,
 force refresh, and reconnect. The session layer resolves `latest` again on every refresh. The diff
-manager target key is `(cwd, mode, startTreeOid, ignoreWhitespace)`.
+manager target key is `(cwd, mode, startTreeOid, targetTreeOid-or-now, ignoreWhitespace)`. Never use
+the ephemeral now-tree OID as the live target identity.
 
 ## Turn lifecycle
 
@@ -84,8 +85,14 @@ Each worktree has one baseline record. Replacement order is:
 Bootstrap removes a new ref left before step 2 and releases an old ref left after step 2. No journal
 or baseline history exists.
 
-Set baseline exposes pending, success, and failure in Changes. Failure stays scoped to that action,
-clears when compare mode changes, and can be dismissed. Retry starts the action again.
+Replacement, explicit clear, and bootstrap reconciliation release baseline refs. Clear removes the
+record before releasing the ref so bootstrap can finish cleanup after a crash. Agent/workspace
+archive and agent hard delete do not clear a baseline because the baseline belongs to the worktree.
+
+Set baseline and Clear baseline expose pending, success, and failure in Changes. Failure stays
+scoped to its action, clears when compare mode changes, and can be dismissed. Retry starts the same
+action again. Clearing the selected baseline returns Changes to the git mode derived from current
+dirty state.
 
 ## Client selection
 
@@ -99,9 +106,13 @@ type ChangesCompareSelection =
   | { kind: "turn"; agentId: string; turnId?: string };
 ```
 
+Key the selection by server, workspace id (cwd only for old payloads without a workspace id), and
+surface identity. Base ref and whitespace preferences do not change the selection key.
+
 Dirty-state expiry applies only to `uncommitted` and `base`. When a reconnect removes a capture
-feature flag, reset an unsupported selection once to the git mode derived from current dirty state.
-Delete the capture-selection overlay store.
+feature flag, the client drops the unsupported subscription before sending it and the app resets
+the selection once to the git mode derived from current dirty state. Delete the capture-selection
+overlay store.
 
 Latest turn binds when selected to the active agent tab in the focused work pane. A browser, file,
 or terminal tab with a background agent tab does not qualify. The bound agent id does not change
@@ -123,18 +134,24 @@ The protocol contains:
 - optional feature flags `checkoutCheckpoints`, `turnDiffs`, and `turnDiffHistory`, each tagged with
   the same removal date, 2027-02-24;
 - `subscribe_checkout_diff_request.compare` modes `uncommitted`, `base`, `checkpoint`, and `turn`,
-  with optional `baseRef`, `ignoreWhitespace`, `agentId`, and `turnId` fields;
+  with optional `baseRef` on `uncommitted` and `base`, required `agentId` on `turn`, optional
+  `turnId` on `turn`, and optional `ignoreWhitespace` on every mode;
 - optional open-string `turnState` on checkout diff subscription responses and updates;
 - optional `checkpointBaseline: { treeOid, capturedAt }` on checkout status responses and updates;
 - `checkout.checkpoint.create.request/response`;
+- `checkout.checkpoint.clear.request/response`;
 - `agent.turns.list.request/response`, whose records carry `turnRecordId`, nullable provider
   `turnId`, timestamps, open-string `outcome`, nullable open-string `captureFailureReason`, and
   `hasDiff`.
 
 `DaemonClient.getCheckoutDiff()` returns `turnState`. `DaemonClient.listAgentTurns()` wraps the
-turn-list RPC. New capture modes and RPCs stay gated by their feature flags.
+turn-list RPC, and `DaemonClient.clearCheckoutCheckpoint()` wraps baseline clear. New capture modes
+and RPCs stay gated by their feature flags.
 
-## Branch file inventory
+## Branch ownership map
+
+This map names the files that own the feature. It is not an exhaustive inventory of changed tests,
+docs, generated files, or integration wiring.
 
 Server ownership lives in:
 
@@ -155,6 +172,7 @@ Wire and client ownership lives in:
 - `packages/client/src/daemon-client.ts`
 - `packages/app/src/review/{state,store}.ts`
 - `packages/app/src/git/{compare-mode,use-working-diff,use-diff-query,diff-pane,query-keys}.ts`
+- `packages/app/src/git/actions-store.ts`
 - `packages/app/src/stores/workspace-layout-actions.ts`
 - `packages/app/src/i18n/resources/*.ts`
 
@@ -165,7 +183,8 @@ capture-related `GIT_INDEX_FILE` diff plumbing, or compare-selection overlay sto
 
 Each capture writes new or changed content to the user's Git object database. Live refreshes can
 write a new blob on every refresh. Start, end, and baseline refs pin their trees, including
-untracked non-ignored content, until retention, replacement, clear, or hard delete releases them.
+untracked non-ignored content. Retention and agent hard delete release turn refs. Replacement,
+explicit clear, and bootstrap reconciliation release baseline refs; archive and hard delete do not.
 Released objects remain until Git prunes them. Paseo does not run garbage collection.
 
 Paseo refs are visible to ref listing, `git bundle --all`, and mirror pushes. Normal branch pushes
