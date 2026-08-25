@@ -5,8 +5,8 @@ import { runGitCommand } from "../../utils/run-git-command.js";
 import { writeJsonFileAtomic } from "../atomic-file.js";
 import {
   buildPaseoCaptureRefName,
-  listCaptureIndexIdentities,
   type CaptureFailureReason,
+  type PaseoCaptureRef,
   type WorktreeCapture,
 } from "./capture.js";
 
@@ -72,7 +72,6 @@ export function turnCaptureId(
 }
 
 export class TurnDiffStore {
-  private readonly paseoHome: string;
   private readonly recordsRoot: string;
   private readonly serverId: string;
   private readonly now: () => Date;
@@ -81,7 +80,6 @@ export class TurnDiffStore {
   private initialized = false;
 
   constructor(options: TurnDiffStoreOptions) {
-    this.paseoHome = options.paseoHome;
     this.recordsRoot = join(options.paseoHome, "turn-diffs", "records");
     this.serverId = options.serverId;
     this.now = options.now ?? (() => new Date());
@@ -129,7 +127,6 @@ export class TurnDiffStore {
         if (reconciled !== record) await this.writeRecord(reconciled);
       }
 
-      await this.pruneOrphanTurnRefs();
       await this.pruneRetention();
       this.initialized = true;
     });
@@ -259,6 +256,20 @@ export class TurnDiffStore {
       .sort((left, right) => right.startedAt.localeCompare(left.startedAt));
   }
 
+  listCaptureRefs(): PaseoCaptureRef[] {
+    this.assertInitialized();
+    const refs: PaseoCaptureRef[] = [];
+    for (const record of this.records.values()) {
+      if (record.startTree) {
+        refs.push({ gitCommonDir: record.gitCommonDir, refName: this.refName(record, "start") });
+      }
+      if (record.endTree) {
+        refs.push({ gitCommonDir: record.gitCommonDir, refName: this.refName(record, "end") });
+      }
+    }
+    return refs;
+  }
+
   private async refMatches(
     record: TurnDiffRecord,
     edge: "start" | "end",
@@ -295,35 +306,6 @@ export class TurnDiffStore {
     }
     for (const turnRecordId of prunedIds) {
       await this.deleteRecord(this.requireRecord(turnRecordId));
-    }
-  }
-
-  private async pruneOrphanTurnRefs(): Promise<void> {
-    const expectedRefsByGitCommonDir = new Map<string, Set<string>>();
-    const gitCommonDirs = new Set<string>();
-    for (const record of this.records.values()) {
-      if (!record.startTree && !record.endTree) continue;
-      gitCommonDirs.add(record.gitCommonDir);
-      const expectedRefs = expectedRefsByGitCommonDir.get(record.gitCommonDir) ?? new Set<string>();
-      if (record.startTree) expectedRefs.add(this.refName(record, "start"));
-      if (record.endTree) expectedRefs.add(this.refName(record, "end"));
-      expectedRefsByGitCommonDir.set(record.gitCommonDir, expectedRefs);
-    }
-    for (const identity of await listCaptureIndexIdentities(this.paseoHome)) {
-      gitCommonDirs.add(identity.gitCommonDir);
-    }
-
-    const namespace = `refs/paseo/${this.serverId}/turns`;
-    for (const gitCommonDir of gitCommonDirs) {
-      if (!(await this.pathExists(gitCommonDir))) continue;
-      const expectedRefs = expectedRefsByGitCommonDir.get(gitCommonDir) ?? new Set<string>();
-      const listed = await runGitCommand(
-        ["--git-dir", gitCommonDir, "for-each-ref", "--format=%(refname)", namespace],
-        { cwd: gitCommonDir },
-      );
-      for (const refName of listed.stdout.split("\n").filter(Boolean)) {
-        if (!expectedRefs.has(refName)) await this.deleteRef(gitCommonDir, refName);
-      }
     }
   }
 

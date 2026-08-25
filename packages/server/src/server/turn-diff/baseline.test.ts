@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
-import { captureWorktree, type WorktreeCapture } from "./capture.js";
+import { captureWorktree, pruneOrphanedPaseoCaptureRefs, type WorktreeCapture } from "./capture.js";
 import { baselineCaptureId, ManualBaselineStore, type ManualBaseline } from "./baseline.js";
 
 function git(cwd: string, args: string[]): string {
@@ -52,6 +52,14 @@ describe("ManualBaselineStore", () => {
     };
   }
 
+  async function sweep(store: ManualBaselineStore): Promise<void> {
+    await pruneOrphanedPaseoCaptureRefs({
+      paseoHome,
+      serverId: "srv_test",
+      referencedRefs: await store.listCaptureRefs(),
+    });
+  }
+
   test("loads a pinned baseline after restart", async () => {
     const store = new ManualBaselineStore(paseoHome, "srv_test");
     await store.initialize();
@@ -61,6 +69,7 @@ describe("ManualBaselineStore", () => {
 
     const restarted = new ManualBaselineStore(paseoHome, "srv_test");
     await restarted.initialize();
+    await sweep(restarted);
 
     await expect(
       restarted.get({ gitCommonDir: capture.gitCommonDir, worktreeRoot: capture.worktreeRoot }),
@@ -78,6 +87,7 @@ describe("ManualBaselineStore", () => {
 
     const restarted = new ManualBaselineStore(paseoHome, "srv_test");
     await restarted.initialize();
+    await sweep(restarted);
 
     await expect(
       restarted.get({
@@ -100,6 +110,7 @@ describe("ManualBaselineStore", () => {
 
     const restarted = new ManualBaselineStore(paseoHome, "srv_test");
     await restarted.initialize();
+    await sweep(restarted);
 
     await expect(
       restarted.get({
@@ -120,9 +131,25 @@ describe("ManualBaselineStore", () => {
 
     const restarted = new ManualBaselineStore(paseoHome, "srv_test");
     await restarted.initialize();
+    await sweep(restarted);
 
     await expect(
       restarted.get({ gitCommonDir: capture.gitCommonDir, worktreeRoot: capture.worktreeRoot }),
     ).resolves.toBeNull();
+  });
+
+  test("clears the record before its ref is released", async () => {
+    const store = new ManualBaselineStore(paseoHome, "srv_test");
+    await store.initialize();
+    const capture = await captureBaseline("clear", "clear\n");
+    const record = baseline(capture, "2026-08-23T01:00:00.000Z");
+    await store.replace(record);
+
+    await expect(store.clear(capture)).resolves.toEqual(record);
+    await expect(store.get(capture)).resolves.toBeNull();
+    expect(git(repo, ["rev-parse", capture.refName])).toBe(capture.treeOid);
+
+    await sweep(store);
+    expect(git(repo, ["for-each-ref", "--format=%(refname)", capture.refName])).toBe("");
   });
 });

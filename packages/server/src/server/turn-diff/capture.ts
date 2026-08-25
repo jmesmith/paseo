@@ -172,6 +172,11 @@ export interface WorktreeIdentity {
   gitCommonDir: string;
 }
 
+export interface PaseoCaptureRef {
+  gitCommonDir: string;
+  refName: string;
+}
+
 class CaptureDeadlineError extends Error {
   readonly reason: Exclude<CaptureFailureReason, "git_error">;
 
@@ -493,6 +498,41 @@ export async function listCaptureIndexIdentities(paseoHome: string): Promise<Wor
     }
   }
   return Array.from(identities.values());
+}
+
+export async function pruneOrphanedPaseoCaptureRefs(input: {
+  paseoHome: string;
+  serverId: string;
+  referencedRefs: PaseoCaptureRef[];
+}): Promise<void> {
+  assertValidGitRefComponent(input.serverId);
+  const expectedRefsByGitCommonDir = new Map<string, Set<string>>();
+  const gitCommonDirs = new Set<string>();
+  for (const captureRef of input.referencedRefs) {
+    gitCommonDirs.add(captureRef.gitCommonDir);
+    const expectedRefs = expectedRefsByGitCommonDir.get(captureRef.gitCommonDir) ?? new Set();
+    expectedRefs.add(captureRef.refName);
+    expectedRefsByGitCommonDir.set(captureRef.gitCommonDir, expectedRefs);
+  }
+  for (const identity of await listCaptureIndexIdentities(input.paseoHome)) {
+    gitCommonDirs.add(identity.gitCommonDir);
+  }
+
+  const namespace = `refs/paseo/${input.serverId}/`;
+  for (const gitCommonDir of gitCommonDirs) {
+    if (!(await pathExists(gitCommonDir))) continue;
+    const expectedRefs = expectedRefsByGitCommonDir.get(gitCommonDir) ?? new Set<string>();
+    const listed = await runGitCommand(
+      ["--git-dir", gitCommonDir, "for-each-ref", "--format=%(refname)", namespace],
+      { cwd: gitCommonDir },
+    );
+    for (const refName of listed.stdout.split("\n").filter(Boolean)) {
+      if (expectedRefs.has(refName)) continue;
+      await runGitCommand(["--git-dir", gitCommonDir, "update-ref", "-d", refName], {
+        cwd: gitCommonDir,
+      });
+    }
+  }
 }
 
 function captureIndexMetadataPath(indexPath: string): string {

@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import { runGitCommand } from "../../utils/run-git-command.js";
 import { writeJsonFileAtomic } from "../atomic-file.js";
-import { buildPaseoCaptureRefName, listCaptureIndexIdentities } from "./capture.js";
+import { buildPaseoCaptureRefName, type PaseoCaptureRef } from "./capture.js";
 
 const ManualBaselineSchema = z.object({
   gitCommonDir: z.string(),
@@ -43,35 +43,14 @@ export class ManualBaselineStore {
 
   async initialize(): Promise<void> {
     if (!this.serverId) return;
-    const records = new Map<string, { baseline: ManualBaseline; filePath: string }>();
-    const gitCommonDirs = new Set<string>();
     for (const filePath of await this.listJsonFiles()) {
       const baseline = ManualBaselineSchema.parse(JSON.parse(await readFile(filePath, "utf8")));
-      gitCommonDirs.add(baseline.gitCommonDir);
       const validRef =
         baseline.refName.startsWith(this.refNamespace()) &&
         (await this.refMatches(baseline.gitCommonDir, baseline.refName, baseline.treeOid));
       if (!validRef) {
         await rm(filePath, { force: true });
         continue;
-      }
-      records.set(`${baseline.gitCommonDir}\0${baseline.refName}`, { baseline, filePath });
-    }
-    for (const identity of await listCaptureIndexIdentities(this.paseoHome)) {
-      gitCommonDirs.add(identity.gitCommonDir);
-    }
-
-    for (const gitCommonDir of gitCommonDirs) {
-      if (!(await this.pathExists(gitCommonDir))) continue;
-      const listed = await runGitCommand(
-        ["--git-dir", gitCommonDir, "for-each-ref", "--format=%(refname)", this.refNamespace()],
-        { cwd: gitCommonDir },
-      );
-      for (const refName of listed.stdout.split("\n").filter(Boolean)) {
-        if (records.has(`${gitCommonDir}\0${refName}`)) continue;
-        await runGitCommand(["--git-dir", gitCommonDir, "update-ref", "-d", refName], {
-          cwd: gitCommonDir,
-        });
       }
     }
   }
@@ -94,6 +73,24 @@ export class ManualBaselineStore {
       await writeJsonFileAtomic(filePath, parsed);
       return previous;
     });
+  }
+
+  async clear(identity: ManualBaselineIdentity): Promise<ManualBaseline | null> {
+    const filePath = this.filePath(identity);
+    return this.serializeMutation(filePath, async () => {
+      const previous = await this.get(identity);
+      await rm(filePath, { force: true });
+      return previous;
+    });
+  }
+
+  async listCaptureRefs(): Promise<PaseoCaptureRef[]> {
+    const refs: PaseoCaptureRef[] = [];
+    for (const filePath of await this.listJsonFiles()) {
+      const baseline = ManualBaselineSchema.parse(JSON.parse(await readFile(filePath, "utf8")));
+      refs.push({ gitCommonDir: baseline.gitCommonDir, refName: baseline.refName });
+    }
+    return refs;
   }
 
   private refNamespace(): string {

@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
-import { captureWorktree, type WorktreeCapture } from "./capture.js";
+import { captureWorktree, pruneOrphanedPaseoCaptureRefs, type WorktreeCapture } from "./capture.js";
 import { TurnDiffStore, turnCaptureId, type TurnDiffRecord } from "./store.js";
 
 function git(cwd: string, args: string[]): string {
@@ -76,6 +76,11 @@ describe("TurnDiffStore", () => {
 
     const restarted = new TurnDiffStore({ paseoHome, serverId: "srv_test" });
     await restarted.initialize();
+    await pruneOrphanedPaseoCaptureRefs({
+      paseoHome,
+      serverId: "srv_test",
+      referencedRefs: restarted.listCaptureRefs(),
+    });
 
     expect(await restarted.listForAgent("agent-1")).toEqual([
       {
@@ -136,7 +141,7 @@ describe("TurnDiffStore", () => {
     expect(git(repo, ["rev-parse", start.refName])).toBe(start.treeOid);
   });
 
-  test("prunes refs written before records and leaves other namespaces alone", async () => {
+  test("prunes every orphan in this server namespace and leaves other servers alone", async () => {
     const orphan = requireCapture(
       await captureWorktree({
         cwd: repo,
@@ -148,16 +153,22 @@ describe("TurnDiffStore", () => {
     const treeOid = git(repo, ["rev-parse", "HEAD^{tree}"]);
     const otherServerRef = "refs/paseo/srv_other/turns/agent-1/other/start";
     const baselineRef = "refs/paseo/srv_test/baselines/manual";
+    const legacyCaptureRef = "refs/paseo/srv_test/captures/legacy";
+    const futureOrphanRef = "refs/paseo/srv_test/future/orphan";
     git(repo, ["update-ref", otherServerRef, treeOid]);
     git(repo, ["update-ref", baselineRef, treeOid]);
+    git(repo, ["update-ref", legacyCaptureRef, treeOid]);
+    git(repo, ["update-ref", futureOrphanRef, treeOid]);
 
     const store = new TurnDiffStore({ paseoHome, serverId: "srv_test" });
     await store.initialize();
+    await pruneOrphanedPaseoCaptureRefs({
+      paseoHome,
+      serverId: "srv_test",
+      referencedRefs: store.listCaptureRefs(),
+    });
 
-    expect(git(repo, ["for-each-ref", "--format=%(refname)", "refs/paseo"]).split("\n")).toEqual([
-      otherServerRef,
-      baselineRef,
-    ]);
+    expect(git(repo, ["for-each-ref", "--format=%(refname)", "refs/paseo"])).toBe(otherServerRef);
     expect(git(repo, ["for-each-ref", "--format=%(refname)", orphan.refName])).toBe("");
   });
 
@@ -234,6 +245,32 @@ describe("TurnDiffStore", () => {
         ]);
       }
     }
+    const expiredRecordId = "expired-by-age";
+    const expiredDirectory = join(paseoHome, "turn-diffs", "records", "agent-2");
+    mkdirSync(expiredDirectory, { recursive: true });
+    writeFileSync(
+      join(expiredDirectory, `${expiredRecordId}.json`),
+      JSON.stringify({
+        turnRecordId: expiredRecordId,
+        agentId: "agent-2",
+        turnId: "provider-expired",
+        gitCommonDir,
+        worktreeRoot: repo,
+        startedAt: "2026-07-01T12:00:00.000Z",
+        completedAt: "2026-07-01T12:01:00.000Z",
+        outcome: "completed",
+        startTree: treeOid,
+        endTree: treeOid,
+        captureFailureReason: null,
+      } satisfies TurnDiffRecord),
+    );
+    for (const edge of ["start", "end"] as const) {
+      git(repo, [
+        "update-ref",
+        `refs/paseo/srv_test/${turnCaptureId("agent-2", expiredRecordId, edge)}`,
+        treeOid,
+      ]);
+    }
 
     const store = new TurnDiffStore({
       paseoHome,
@@ -246,12 +283,17 @@ describe("TurnDiffStore", () => {
       Array.from({ length: 20 }, (_, offset) => `retained-${String(21 - offset).padStart(2, "0")}`),
     );
     expect(existsSync(join(recordsDirectory, "retained-00.json"))).toBe(false);
+    expect(await store.listForAgent("agent-2")).toEqual([]);
+    expect(existsSync(join(expiredDirectory, `${expiredRecordId}.json`))).toBe(false);
     expect(
       git(repo, [
         "for-each-ref",
         "--format=%(refname)",
         "refs/paseo/srv_test/turns/agent-1/retained-00",
       ]),
+    ).toBe("");
+    expect(
+      git(repo, ["for-each-ref", "--format=%(refname)", "refs/paseo/srv_test/turns/agent-2"]),
     ).toBe("");
   });
 });

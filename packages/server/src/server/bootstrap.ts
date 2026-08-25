@@ -147,6 +147,7 @@ import {
 } from "./workspace-registry.js";
 import { CheckoutDiffManager } from "./checkout-diff-manager.js";
 import { ManualBaselineStore } from "./turn-diff/baseline.js";
+import { pruneOrphanedPaseoCaptureRefs } from "./turn-diff/capture.js";
 import { TurnDiffService } from "./turn-diff/lifecycle.js";
 import { TurnDiffStore } from "./turn-diff/store.js";
 import { ScheduleService } from "./schedule/service.js";
@@ -921,6 +922,14 @@ export async function createPaseoDaemon(
   logger.info({ elapsed: elapsed() }, "Turn diff store initialized");
   const baselineStore = new ManualBaselineStore(config.paseoHome, serverId);
   await baselineStore.initialize();
+  await pruneOrphanedPaseoCaptureRefs({
+    paseoHome: config.paseoHome,
+    serverId,
+    referencedRefs: [
+      ...turnDiffStore.listCaptureRefs(),
+      ...(await baselineStore.listCaptureRefs()),
+    ],
+  });
   logger.info({ elapsed: elapsed() }, "Turn diff baseline store initialized");
   const turnDiffService = new TurnDiffService({
     paseoHome: config.paseoHome,
