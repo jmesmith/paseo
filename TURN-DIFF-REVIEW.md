@@ -1233,3 +1233,175 @@ required; `packages/app/e2e/browser/changes-pane.spec.ts` compiles through the r
 typecheck. Final `npm run typecheck`, `npm run lint`, and `npm run format` passed. No
 `PASEO_GIT_*` variables were set, the main daemon and `.dev/paseo-home` were untouched, and nothing
 was pushed.
+
+## Round 4 — client/protocol review (Codex), after fix commits `b4b6431c9..88b7be4e3`
+
+All 9 app/protocol/client test files pass individually. Round-3 items 2, 3 (subscriptions), 4, 9,
+12, 13 verified resolved with `path:line`; 8, 10-client, 14 partial (below). Old app parses every
+new daemon→app message. Old daemon does NOT accept everything the new app sends: finding 1.
+
+### Findings
+
+1. **BLOCKER — capture RPC methods cross a downgrade without their flags.** `listAgentTurns`,
+   `createCheckoutCheckpoint`, `clearCheckoutCheckpoint` (`daemon-client.ts:2927`, `:3931`, `:3944`)
+   send without checking `turnDiffHistory` / `checkoutCheckpoints`. Calls made while `connecting`
+   are queued (`:1612`); on hello the client records the downgraded features and flushes the queue
+   (`:6091`) before notifying app listeners (`:6107`). Reconnect to an older host and press Set/Clear
+   baseline during `connecting` → unknown inbound message at the old daemon. Fix: tag queued feature
+   RPCs with their capability and revalidate against the current hello before flush; direct-send
+   guard on all three; connected-without-flag and queued-downgrade tests for each.
+2. **BLOCKER — replacing or clearing a baseline leaves Changes on the old baseline tree.** The app
+   reads `status.checkpointBaseline` but its tree OID is in neither `diffCompare` nor the
+   query/subscription key (`use-working-diff.ts:180`, `:201`, `query-keys.ts:24`). Set baseline
+   again while in `checkpoint` mode rewrites the same selection → no resubscribe → A→worktree keeps
+   rendering instead of B→worktree. Clear resets only the invoking surface (`diff-pane.tsx:346`,
+   `:377`); another surface stays in checkpoint mode. Fix: include the baseline tree OID in
+   checkpoint query/subscription identity; reset every checkpoint selection for the checkout when
+   status reports no baseline; replacement-while-selected and two-surface clear tests; fix the
+   architecture row's sharing claim.
+3. **MAJOR — turn empty-state copy lies under whitespace filtering.** `diff-pane.tsx:945` returns
+   "No changes yet" / "This turn didn't change files" before checking `hideWhitespace`. Fix: keep
+   "No turns yet" precedence, then the whitespace-hidden copy, then turn copy; active and completed
+   whitespace-only tests.
+4. **MINOR —** `push-router.ts:39`, `:701` keep the pre-discriminated compare type (`agentId`
+   optional on `turn`); a malformed route reaches `compare.agentId.trim()` (`daemon-client.ts:3731`).
+   Fix: protocol-inferred type; `CheckoutDiffCompareSchema.safeParse()` on metadata.
+5. **MINOR —** feature-loss reset (`use-working-diff.ts:139`) and action-context clearing
+   (`diff-pane.tsx:331`) are state transforms in effects (`coding-standards.md:86`). Fix: reset at
+   the server-info data boundary; key the action error by context.
+6. **MINOR —** Clear baseline has no dismiss-path test (`changes-pane.spec.ts:1654`, `:1691`);
+   `actions-store.test.ts:198` uses `as unknown as` for the client seam.
+7. **MINOR —** `TURN-DIFF-PLAN.md:169` lists `diff-pane.ts`; the file is `diff-pane.tsx`.
+
+VERDICT: REVISE (client/protocol half).
+
+## Round 4 — server review (Grok), after fix commits `b4b6431c9..88b7be4e3`
+
+All 14 server test files pass individually; typecheck and lint pass. Warm `captureWorktreeNow` on a
+clone, 25 runs: min 42.9, median 45.3, **p95 47.8 ms**, max 49.0 — budget PASS. Every round-3 server
+item verified resolved with `path:line`: target key (`checkout-diff-manager.ts:199-206`, two-target
+test `checkout-diff-manager.tree.test.ts:118-205`); failed-start identity and `startTree === null`
+settlement (`lifecycle.ts:87-105`, `:235-242`; production-ordering test `lifecycle.test.ts:420-477`);
+cached ignore paths and identity (`capture.ts:110-111`, `:406-431`, `:622-642`), with the nested
+`.gitignore`-added-later case constructed by the reviewer and honored via `add -A --verbose`
+detection + reseed (`capture.ts:753-780`); `steerOrReplaceActiveTurn` replaces during the capture
+window (`agent-manager.ts:2479-2486`; combined-API test `lifecycle.test.ts:332-383`; the app path
+`agent-prompt.ts:49-61, 107-113` cannot reach "already has an active run"); discriminated union
+rejected at the inbound boundary (`websocket-server.ts:2211-2221`) and again in the session
+(`checkout-session.ts:581-647`); clear ordering record-then-ref with bootstrap sweep covering the
+crash between (`checkout-session.ts:403-411`, `baseline.ts:78-84`, `baseline.test.ts:141-154`);
+namespace sweep keeps only referenced refs and never touches another server id
+(`capture.ts:521-534`, `bootstrap.ts:925-932`, `store.test.ts:144-173`); `A`/`D` tree tests and real
+30-day aging (`checkout-git.tree.test.ts:42-75`, `store.test.ts:248-287`). Regressions checked and
+holding: archive does not delete; hard delete removes records and refs; restart abandons; end
+capture binds by `agentId + providerTurnId`; now-capture sharing; start-before-now; `high`
+priority; failure reasons; ref validation.
+
+Minors: (1) warm ignore invalidation stats the previously resolved `core.excludesFile` path, so
+changing that config to a different file does not reseed (`capture.ts:598-616` vs `:622-642`);
+(2) no committed test for a nested `.gitignore` added after the cached path list (root case is
+tested at `capture.test.ts:189-229`; nested lives only in `add --verbose` parsing, `:644-667`).
+
+VERDICT: APPROVE (server half).
+
+## Round 4 — consolidation (Claude, coordinator)
+
+Server half approved. Client half has two blockers that are both "identity missing from a
+boundary": RPC methods not gated where subscriptions are, and the baseline tree absent from the
+checkpoint subscription identity. Decisions:
+
+- Selection resets (feature loss, no-baseline) happen at the data boundary where `server_info` and
+  checkout status enter the app, the way `expireStaleDiffModeOverridesInState` already works — not
+  in render effects. That resolves client minor 5 together with blocker 2.
+- The two server minors ride along because they are cheap and touch only `capture.ts` and its test.
+
+### Required changes for the round-4 fix (ranked)
+
+1. [blocker] `createCheckoutCheckpoint`, `clearCheckoutCheckpoint`, `listAgentTurns` check their
+   flag at direct send; RPCs queued while `connecting` carry their required capability and are
+   revalidated against the current hello before flush, failing with the same typed unsupported
+   error the subscriptions use. Tests: connected-without-flag and queued-downgrade for all three.
+2. [blocker] Checkpoint subscription identity includes the baseline tree OID from
+   `status.checkpointBaseline` in `diffCompare` and the query key, so replacement resubscribes;
+   when status reports no baseline, every `checkpoint` selection for that `(serverId, cwd)` resets
+   at the status data boundary. Tests: replacement-while-selected; clear from a second surface.
+   Fix the architecture row's sharing claim.
+3. [major] Turn empty-state precedence: no turns → whitespace-hidden copy → active/completed copy;
+   active and completed whitespace-only tests.
+4. [minor] `push-router.ts` uses the protocol-inferred compare type and
+   `CheckoutDiffCompareSchema.safeParse()` on route metadata.
+5. [minor] Feature-loss reset and action-context clearing leave `useEffect` (data boundary; keyed
+   action error).
+6. [minor] Failed-clear dismissal Playwright case; typed client seam in `actions-store.test.ts`.
+7. [minor] Plan ownership map lists `diff-pane.tsx`.
+8. [minor, server] Ignore fingerprint includes the current `core.excludesFile` config value so a
+   changed setting reseeds.
+9. [minor, server] Committed test: nested `.gitignore` added after the cached path list is honored
+   on the next capture.
+
+## Round 4 — response (Codex fixer)
+
+All nine required changes are implemented. There is no pushback.
+
+1. `68bb2c917` gates `listAgentTurns`, `createCheckoutCheckpoint`, and
+   `clearCheckoutCheckpoint` in `packages/client/src/daemon-client.ts`. Pending sends carry their
+   required feature, and the hello flush rejects downgraded requests with
+   `UnsupportedDaemonFeatureError` before writing to the socket. `daemon-client.test.ts` covers
+   connected flag loss and queued downgrade for all three RPCs.
+2. `b13515a27` carries `checkpointBaseline.treeOid` through the checkpoint compare and query route
+   identity in `messages.ts`, `compare-mode.ts`, `use-working-diff.ts`, `use-diff-query.ts`,
+   `query-keys.ts`, and `push-router.ts`. `daemon-client.ts` strips the local identity field before
+   the wire request, leaving the daemon to resolve the current baseline. Checkout status fetches
+   and pushes reset every checkpoint selection for the same `(serverId, cwd)` when the baseline is
+   absent. The compare, query-key, push-router, status-cache, review-store, wire, and client tests
+   cover replacement, resubscription, two-surface clear, and store-level reset. The Git diff row in
+   `docs/architecture.md` now includes `checkpointTreeOid` in its sharing identity.
+3. `9dc508132` changes `diff-pane.tsx` empty-state precedence to no turns, hidden whitespace, then
+   active/completed turn copy. `changes-pane.spec.ts` adds active and completed whitespace-hidden
+   cases while retaining the unfiltered active and completed cases.
+4. `b13515a27` replaces the local push-router compare shape with protocol-inferred
+   `CheckoutDiffCompare` and parses route metadata through
+   `CheckoutDiffCompareSchema.safeParse()`. `push-router.test.ts` proves malformed turn metadata is
+   ignored before subscription setup.
+5. `b13515a27` moves unsupported capture-selection resets to
+   `session-store.ts:updateSessionServerInfo`; `use-working-diff.ts` no longer performs the reset in
+   an effect. `9dc508132` removes the action-error clearing effect from `diff-pane.tsx` and keys
+   errors by server, checkout, compare mode, and action.
+6. `9dc508132` adds the failed-clear dismissal case to `changes-pane.spec.ts`. `932cd9a1f` replaces
+   every `as unknown as` client fixture in `actions-store.test.ts` with a real typed `DaemonClient`
+   and method-level Vitest spies.
+7. `9095908f2` corrects the ownership map in `TURN-DIFF-PLAN.md` to list `diff-pane.tsx`. Every
+   other path in the map was checked and exists.
+8. `938ba3e5e` re-reads `core.excludesFile` once per capture in `capture.ts`, includes the current
+   config value in the ignore fingerprint, and rediscovers ignore paths when it changes.
+   `capture.test.ts` switches between two configured excludes files and verifies reseeding.
+9. `938ba3e5e` adds the committed nested `.gitignore` regression test. It warms the persistent
+   capture index with a nested untracked file, adds the nested ignore file, then verifies the next
+   tree includes `.gitignore` and excludes the newly ignored file.
+
+### Verification
+
+Final individual Vitest runs, all with `--bail=1` and redirected output:
+
+- `packages/protocol/src/messages.wire-compat.test.ts` — PASS (14)
+- `packages/client/src/daemon-client.test.ts` — PASS (128)
+- `packages/app/src/data/push-router.test.ts` — PASS (10)
+- `packages/app/src/git/checkout-status-cache.test.ts` — PASS (14)
+- `packages/app/src/git/compare-mode.test.ts` — PASS (8)
+- `packages/app/src/git/query-keys.test.ts` — PASS (6)
+- `packages/app/src/review/store.test.ts` — PASS (21)
+- `packages/app/src/git/actions-store.test.ts` — PASS (14)
+- `packages/server/src/server/turn-diff/capture.test.ts` — PASS (14)
+- `packages/server/src/server/daemon-e2e/turn-diffs.e2e.test.ts` — PASS (1)
+
+`packages/app/src/stores/session-store.test.ts` also passed (23) during the server-info-boundary
+work. Its first run exposed AsyncStorage errors from no-op persisted-store writes in the Node test
+environment; the boundary functions now preserve state identity and skip `setState` when no
+selection changes, and the rerun passed without unhandled errors.
+
+`npm run build:client`, `npm run build:server`, final `npm run typecheck`, final `npm run lint`, and
+`npm run format` passed. Two interim typechecks found the push-router discriminated-union access and
+one nullable action-error access; both were corrected before commit and all later typechecks
+passed. Playwright was not run; the changed `changes-pane.spec.ts` compiles through typecheck. No
+`PASEO_GIT_*` variables were set, the daemon and `.dev/paseo-home` were untouched, and nothing was
+pushed.
