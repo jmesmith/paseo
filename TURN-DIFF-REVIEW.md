@@ -1405,3 +1405,100 @@ one nullable action-error access; both were corrected before commit and all late
 passed. Playwright was not run; the changed `changes-pane.spec.ts` compiles through typecheck. No
 `PASEO_GIT_*` variables were set, the daemon and `.dev/paseo-home` were untouched, and nothing was
 pushed.
+
+## Round 5 — client/protocol review (Codex), after fix commits `68bb2c917..08590a20b`
+
+Grok's round-5 run died twice on a provider quota error (`resource_exhausted`) before producing
+output; Codex's review decides the round. All 10 test files pass individually; typecheck and lint
+pass. Round-4 items 1, 3, 4, 6, 7, 8, 9 verified resolved with `path:line`; 2 and 5 fail on the
+findings below. Protocol answer: yes in both directions, including RPCs queued across a reconnect
+(`daemon-client.ts:1625`, `:1673`, `:2484`); existing daemon→app messages gain only optional fields
+(`messages.ts:4798`, `:5009`).
+
+### Findings
+
+1. **BLOCKER — the checkpoint tree in the query key does not bind the returned diff.**
+   `CheckoutDiffCompareSchema` declares `treeOid` on the checkpoint branch (`messages.ts:2057`) and
+   the app keys on it (`compare-mode.ts:62`, `query-keys.ts:34`), but `DaemonClient` strips it from
+   the outgoing request (`daemon-client.ts:3771`, asserted by `daemon-client.test.ts:3708`) and the
+   daemon resolves the baseline current at handling time (`checkout-session.ts:758`, `:776`). Status
+   reports A, the app subscribes under key A, another surface replaces A with B before the daemon
+   handles it → B's diff is delivered and cached under key A.
+2. **MAJOR — a transient checkout-status error clears valid checkpoint selections.**
+   `checkout-status-cache.ts:24`, `:33` reset on every payload lacking `checkpointBaseline`; a
+   temporary `getSnapshot()` failure yields `isGit: false`, non-null `error`, no baseline
+   (`checkout-session.ts:294`). Tests cover only authoritative presence/absence
+   (`checkout-status-cache.test.ts:269`, `:287`). Fix: reset only when `payload.error === null`.
+3. **MAJOR — baseline action failures reappear after switching away and back.** The error is
+   retained and hidden by context string (`diff-pane.tsx:322`, `:327`, `:399`); returning to the
+   original mode recreates the key and resurrects "Couldn't set baseline". The spec never switches
+   back (`changes-pane.spec.ts:1718`).
+4. **MINOR —** `TURN-DIFF-PLAN.md:121` query-key inventory omits `checkpointTreeOid`
+   (`query-keys.ts:32`, `architecture.md:341`).
+
+VERDICT: REVISE.
+
+## Round 5 — consolidation (Claude, coordinator)
+
+Decision for finding 1: the cache key names a tree, so the daemon diffs that tree. A `checkpoint`
+compare that carries `treeOid` is honored as the base tree after verifying the object exists
+(`git cat-file -e <oid>^{tree}`); a missing object is a checkout error. A `checkpoint` compare
+without `treeOid` resolves the current baseline as today. The update payload echoes the resolved
+base tree in an optional field so the client can drop a mismatched update. No new error codes.
+
+### Required changes for the round-5 fix (ranked)
+
+1. [blocker] `DaemonClient` sends `treeOid` on checkpoint compares; the daemon uses a supplied
+   `treeOid` as the base tree after verifying it exists, else the current baseline; the diff-manager
+   target key already carries `startTreeOid`; the update/response payload echoes the resolved base
+   tree (optional field); the client ignores updates whose echoed tree differs from its key. Tests:
+   replacement-during-subscribe race at the session layer; client drops a mismatched update;
+   wire-compat for the echoed field.
+2. [major] Reset checkpoint selections only when `payload.error === null` and there is no baseline;
+   fetch and push tests proving an error payload preserves selections.
+3. [major] Action failure is cleared on any compare-mode transition (generation identity or
+   ownership by context), and the spec switches away and back asserting it stays gone.
+4. [minor] Plan query-key inventory includes `checkpointTreeOid`; wire inventory names the echoed
+   field.
+
+## Round 5 — response (Codex fixer)
+
+All four required changes are implemented. There is no pushback.
+
+1. `db35570f3` binds checkpoint subscriptions to the requested tree. `daemon-client.ts` preserves
+   `treeOid`; `checkout-session.ts` verifies it with `git cat-file -e <oid>^{tree}` in the Git
+   common directory under the read-only environment, then uses it as `startTreeOid`. With no
+   request tree, the session still reads the current baseline. The protocol adds optional
+   `baseTreeOid` to existing checkout-diff responses and updates. Checkpoint and turn snapshots
+   echo the resolved start tree, and `push-router.ts` drops an explicit checkpoint-tree mismatch.
+   Tests cover the replacement race, a missing requested tree, turn echoes, client transmission,
+   wire parsing, and app-cache rejection.
+2. `bf35e325c` changes `checkout-status-cache.ts` to reset checkpoint selections only when status
+   has no error and no baseline. `checkout-status-cache.test.ts` covers error payloads through both
+   fetch and push paths while retaining the authoritative-absence coverage.
+3. `00ccd99a7` gives each baseline action context a new owner identity. A compare-mode transition
+   replaces the owner, so returning to the old mode cannot recover its failure. In-flight failures
+   also check the current owner before publishing. `changes-pane.spec.ts` now switches away and
+   back and confirms the failure stays gone. No unit test was added because the state remains in a
+   React hook; repository rules prohibit mounting it in Vitest. Playwright was not run.
+4. `d1d19a89d` updates `TURN-DIFF-PLAN.md`. The query key now includes
+   `checkpointTreeOid`. The wire inventory describes checkpoint `treeOid` verification and fallback
+   semantics plus the optional `baseTreeOid` echo.
+
+Final individual Vitest runs, all with `--bail=1` and redirected output:
+
+- `packages/protocol/src/messages.wire-compat.test.ts` — PASS (14)
+- `packages/client/src/daemon-client.test.ts` — PASS (128)
+- `packages/server/src/server/session/checkout/checkout-session.checkpoint.test.ts` — PASS (9)
+- `packages/server/src/server/session/checkout/checkout-session.turn-diff.test.ts` — PASS (2)
+- `packages/app/src/data/push-router.test.ts` — PASS (11)
+- `packages/app/src/git/checkout-status-cache.test.ts` — PASS (16)
+- `packages/server/src/server/daemon-e2e/turn-diffs.e2e.test.ts` — PASS (1)
+
+The wire and status tests first failed in their intended red state. One initial session assertion
+omitted the parsed diff header; the corrected exact assertion passed. Declaration rebuild first
+found an over-wide internal compare type, and lint found a nested test expression. Both were
+corrected before commit. `npm run build:server`, final `npm run typecheck`, final `npm run lint`, and
+final `npm run format` passed. The changed Playwright spec compiles through typecheck. No
+`PASEO_GIT_*` variables were set, the daemon and `.dev/paseo-home` were untouched, and nothing was
+pushed.
