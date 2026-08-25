@@ -16,8 +16,8 @@ import type { Logger } from "pino";
 import type { ProviderOptions, ToolPolicy } from "@getpaseo/protocol/agent-types";
 import { z } from "zod";
 import type { TerminalManager } from "../../terminal/terminal-manager.js";
-import type { ResolvedTurnDiff, TurnDiffService } from "../turn-diff/turn-diff-service.js";
-import type { TurnDiffRecord } from "../turn-diff/turn-diff-store.js";
+import type { ResolvedTurnDiff, TurnDiffService } from "../turn-diff/lifecycle.js";
+import type { TurnDiffRecord } from "../turn-diff/store.js";
 
 import {
   getAgentStreamEventTurnId,

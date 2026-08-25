@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { captureWorktree, type WorktreeCapture } from "./capture.js";
-import { TurnDiffStore, turnCaptureId, type TurnDiffRecord } from "./turn-diff-store.js";
+import { TurnDiffStore, turnCaptureId, type TurnDiffRecord } from "./store.js";
 
 function git(cwd: string, args: string[]): string {
   return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
@@ -22,7 +22,7 @@ describe("TurnDiffStore", () => {
   let paseoHome: string;
 
   beforeEach(() => {
-    root = realpathSync.native(mkdtempSync(join(tmpdir(), "turn-diff-store-")));
+    root = realpathSync.native(mkdtempSync(join(tmpdir(), "turn-diff-records-")));
     repo = join(root, "repo");
     paseoHome = join(root, "paseo-home");
     mkdirSync(repo, { recursive: true });

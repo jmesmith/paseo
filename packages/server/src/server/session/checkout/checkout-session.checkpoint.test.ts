@@ -8,7 +8,7 @@ import { getCheckoutDiff } from "../../../utils/checkout-git.js";
 import { CheckoutDiffManager } from "../../checkout-diff-manager.js";
 import type { SessionOutboundMessage } from "../../messages.js";
 import { createNoopWorkspaceGitService } from "../../test-utils/workspace-git-service-stub.js";
-import { ManualBaselineStore } from "../../turn-diff/baseline-store.js";
+import { ManualBaselineStore } from "../../turn-diff/baseline.js";
 import type { WorkspaceGitSnapshotOptions } from "../../workspace-git-service.js";
 import { CheckoutSession } from "./checkout-session.js";
 

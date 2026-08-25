@@ -146,9 +146,9 @@ import {
   type WorkspaceArchiveContext,
 } from "./workspace-registry.js";
 import { CheckoutDiffManager } from "./checkout-diff-manager.js";
-import { TurnDiffService } from "./turn-diff/turn-diff-service.js";
-import { TurnDiffStore } from "./turn-diff/turn-diff-store.js";
-import { ManualBaselineStore } from "./turn-diff/baseline-store.js";
+import { ManualBaselineStore } from "./turn-diff/baseline.js";
+import { TurnDiffService } from "./turn-diff/lifecycle.js";
+import { TurnDiffStore } from "./turn-diff/store.js";
 import { ScheduleService } from "./schedule/service.js";
 import { DaemonConfigStore, type MutableDaemonConfig } from "./daemon-config-store.js";
 import { createOrchestrationSkills } from "./orchestration-skills/index.js";

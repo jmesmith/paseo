@@ -28,7 +28,7 @@ import {
 } from "../../test-utils/workspace-git-service-stub.js";
 import { expandTilde } from "../../../utils/path.js";
 import type { GitMetadataGenerator } from "./git-metadata-generator.js";
-import { ManualBaselineStore } from "../../turn-diff/baseline-store.js";
+import { ManualBaselineStore } from "../../turn-diff/baseline.js";
 
 function isCheckDetailsResponse(msg: SessionOutboundMessage): boolean {
   return msg.type === "checkout.forge.get_check_details.response";

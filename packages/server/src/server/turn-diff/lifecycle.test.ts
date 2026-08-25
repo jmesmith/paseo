@@ -13,8 +13,8 @@ import type {
   AgentSessionConfig,
   AgentStreamEvent,
 } from "../agent/agent-sdk-types.js";
-import { TurnDiffService, type TurnDiffTerminalOutcome } from "./turn-diff-service.js";
-import { TurnDiffStore } from "./turn-diff-store.js";
+import { TurnDiffService, type TurnDiffTerminalOutcome } from "./lifecycle.js";
+import { TurnDiffStore } from "./store.js";
 import { captureWorktree } from "./capture.js";
 
 function git(cwd: string, args: string[]): string {
@@ -171,7 +171,7 @@ describe("turn diff AgentManager integration", () => {
   let paseoHome: string;
 
   beforeEach(() => {
-    root = realpathSync.native(mkdtempSync(join(tmpdir(), "turn-diff-service-")));
+    root = realpathSync.native(mkdtempSync(join(tmpdir(), "turn-diff-lifecycle-")));
     repo = join(root, "repo");
     paseoHome = join(root, "paseo-home");
     mkdirSync(repo, { recursive: true });

@@ -8,9 +8,9 @@ import { getCheckoutDiff } from "../../../utils/checkout-git.js";
 import { CheckoutDiffManager } from "../../checkout-diff-manager.js";
 import type { SessionOutboundMessage } from "../../messages.js";
 import { createNoopWorkspaceGitService } from "../../test-utils/workspace-git-service-stub.js";
-import { ManualBaselineStore } from "../../turn-diff/baseline-store.js";
-import { TurnDiffService } from "../../turn-diff/turn-diff-service.js";
-import { TurnDiffStore } from "../../turn-diff/turn-diff-store.js";
+import { ManualBaselineStore } from "../../turn-diff/baseline.js";
+import { TurnDiffService } from "../../turn-diff/lifecycle.js";
+import { TurnDiffStore } from "../../turn-diff/store.js";
 import { CheckoutSession } from "./checkout-session.js";
 
 function git(cwd: string, args: string[]): string {

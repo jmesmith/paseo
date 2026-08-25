@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { captureWorktree, type WorktreeCapture } from "./capture.js";
-import { baselineCaptureId, ManualBaselineStore, type ManualBaseline } from "./baseline-store.js";
+import { baselineCaptureId, ManualBaselineStore, type ManualBaseline } from "./baseline.js";
 
 function git(cwd: string, args: string[]): string {
   return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();

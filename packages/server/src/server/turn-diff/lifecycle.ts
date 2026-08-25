@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type pino from "pino";
 import { captureWorktree, releaseWorktreeCapture, type WorktreeCapture } from "./capture.js";
-import { TurnDiffStore, turnCaptureId, type TurnDiffRecord } from "./turn-diff-store.js";
+import { TurnDiffStore, turnCaptureId, type TurnDiffRecord } from "./store.js";
 
 export interface TurnDiffRefreshTarget {
   scheduleRefreshForCwd(cwd: string): void;
@@ -61,7 +61,7 @@ export class TurnDiffService {
     this.serverId = options.serverId;
     this.store = options.store;
     this.checkoutDiffManager = options.checkoutDiffManager;
-    this.logger = options.logger.child({ module: "turn-diff-service" });
+    this.logger = options.logger.child({ module: "turn-diff-lifecycle" });
     this.idFactory = options.idFactory ?? randomUUID;
     this.now = options.now ?? (() => new Date());
     this.captureTimeoutMs = options.captureTimeoutMs;

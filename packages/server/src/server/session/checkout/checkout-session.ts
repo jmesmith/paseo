@@ -39,7 +39,7 @@ import {
   baselineCaptureId,
   ManualBaselineStore,
   type ManualBaseline,
-} from "../../turn-diff/baseline-store.js";
+} from "../../turn-diff/baseline.js";
 import {
   captureWorktree,
   releaseWorktreeCapture,
@@ -69,7 +69,7 @@ import {
 import { runGitCommand } from "../../../utils/run-git-command.js";
 import { expandTilde } from "../../../utils/path.js";
 import type { GitMetadataGenerator } from "./git-metadata-generator.js";
-import type { TurnDiffService } from "../../turn-diff/turn-diff-service.js";
+import type { TurnDiffService } from "../../turn-diff/lifecycle.js";
 
 /**
  * The collaborators a checkout command reaches that are NOT part of the checkout
