@@ -16,6 +16,7 @@ export type CheckoutGitAsyncActionId =
   | "pull-and-push"
   | "refresh"
   | "set-checkpoint"
+  | "clear-checkpoint"
   | "create-pr"
   | "merge-pr-squash"
   | "merge-pr-merge"
@@ -108,6 +109,7 @@ interface CheckoutGitActionsStoreState {
   pullAndPush: (params: { serverId: string; cwd: string }) => Promise<void>;
   refresh: (params: { serverId: string; cwd: string }) => Promise<void>;
   setCheckpoint: (params: { serverId: string; cwd: string }) => Promise<void>;
+  clearCheckpoint: (params: { serverId: string; cwd: string }) => Promise<void>;
   createPr: (params: { serverId: string; cwd: string }) => Promise<void>;
   mergePr: (params: {
     serverId: string;
@@ -256,6 +258,24 @@ export const useCheckoutGitActionsStore = create<CheckoutGitActionsStoreState>()
         }
         if (payload.treeOid === null || payload.capturedAt === null) {
           throw new Error(i18n.t("workspace.git.diff.failedSetBaseline"));
+        }
+      },
+    });
+  },
+
+  clearCheckpoint: async ({ serverId, cwd }) => {
+    await runCheckoutAction({
+      serverId,
+      cwd,
+      actionId: "clear-checkpoint",
+      run: async () => {
+        const client = resolveClient(serverId);
+        const payload = await client.clearCheckoutCheckpoint(cwd);
+        if (payload.error) {
+          throw new Error(payload.error.message);
+        }
+        if (!payload.success) {
+          throw new Error(i18n.t("workspace.git.diff.failedClearBaseline"));
         }
       },
     });

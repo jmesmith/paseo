@@ -147,6 +147,7 @@ async function hideTurnDiffs(page: Page): Promise<void> {
 }
 
 interface TurnDiffResponseOverride {
+  checkpointCreateErrorMessage?: string;
   diffTooLarge?: boolean;
   errorMessage?: string;
   turnState?: string;
@@ -157,10 +158,38 @@ async function overrideTurnDiffResponse(
   responseOverride: TurnDiffResponseOverride,
 ): Promise<void> {
   const turnSubscriptionIds = new Set<string>();
+  let checkpointCreateFailed = false;
   await page.routeWebSocket(daemonWsRoutePattern(), (browserSocket) => {
     const serverSocket = browserSocket.connectToServer();
     browserSocket.onMessage((message) => {
       if (typeof message === "string") {
+        const checkpointRequest = isCheckpointCreateRequest(message);
+        if (
+          checkpointRequest &&
+          responseOverride.checkpointCreateErrorMessage &&
+          !checkpointCreateFailed
+        ) {
+          checkpointCreateFailed = true;
+          browserSocket.send(
+            JSON.stringify({
+              type: "session",
+              message: {
+                type: "checkout.checkpoint.create.response",
+                payload: {
+                  cwd: checkpointRequest.cwd,
+                  treeOid: null,
+                  capturedAt: null,
+                  error: {
+                    code: "UNKNOWN",
+                    message: responseOverride.checkpointCreateErrorMessage,
+                  },
+                  requestId: checkpointRequest.requestId,
+                },
+              },
+            }),
+          );
+          return;
+        }
         const envelope = parseInboundEnvelope(message);
         const request = envelope?.type === "session" ? envelope.message : null;
         if (
@@ -216,6 +245,20 @@ function isCheckpointCreateRequest(message: string): {
   if (
     envelope?.type !== "session" ||
     envelope.message.type !== "checkout.checkpoint.create.request"
+  ) {
+    return null;
+  }
+  return { cwd: envelope.message.cwd, requestId: envelope.message.requestId };
+}
+
+function isCheckpointClearRequest(message: string): {
+  cwd: string;
+  requestId: string;
+} | null {
+  const envelope = parseInboundEnvelope(message);
+  if (
+    envelope?.type !== "session" ||
+    envelope.message.type !== "checkout.checkpoint.clear.request"
   ) {
     return null;
   }
@@ -278,6 +321,61 @@ async function holdNextCheckpointCreateRequest(page: Page): Promise<{ release: (
   };
 }
 
+async function failNextCheckpointClearRequest(page: Page): Promise<void> {
+  let failed = false;
+  await page.routeWebSocket(daemonWsRoutePattern(), (browserSocket) => {
+    const serverSocket = browserSocket.connectToServer();
+    browserSocket.onMessage((message) => {
+      if (typeof message === "string") {
+        const request = isCheckpointClearRequest(message);
+        if (request && !failed) {
+          failed = true;
+          browserSocket.send(
+            JSON.stringify({
+              type: "session",
+              message: {
+                type: "checkout.checkpoint.clear.response",
+                payload: {
+                  cwd: request.cwd,
+                  success: false,
+                  error: { code: "UNKNOWN", message: "Couldn't clear baseline." },
+                  requestId: request.requestId,
+                },
+              },
+            }),
+          );
+          return;
+        }
+      }
+      serverSocket.send(message);
+    });
+    serverSocket.onMessage((message) => browserSocket.send(message));
+  });
+}
+
+async function holdNextCheckpointClearRequest(page: Page): Promise<{ release: () => void }> {
+  let releaseHeld: (() => void) | undefined;
+  const held = new Promise<void>((resolve) => {
+    releaseHeld = resolve;
+  });
+  await page.routeWebSocket(daemonWsRoutePattern(), (browserSocket) => {
+    const serverSocket = browserSocket.connectToServer();
+    browserSocket.onMessage((message) => {
+      if (typeof message === "string" && isCheckpointClearRequest(message)) {
+        void held.then(() => serverSocket.send(message));
+        return;
+      }
+      serverSocket.send(message);
+    });
+    serverSocket.onMessage((message) => browserSocket.send(message));
+  });
+  return {
+    release: () => {
+      releaseHeld?.();
+    },
+  };
+}
+
 async function openChangesOptionsMenu(page: Page): Promise<void> {
   const panel = page.getByTestId("working-diff-panel").filter({ visible: true });
   await panel.getByRole("button", { name: "Diff options" }).click();
@@ -286,6 +384,11 @@ async function openChangesOptionsMenu(page: Page): Promise<void> {
 async function setChangesBaseline(page: Page): Promise<void> {
   await openChangesOptionsMenu(page);
   await page.getByTestId("changes-set-baseline").click();
+}
+
+async function clearChangesBaseline(page: Page): Promise<void> {
+  await openChangesOptionsMenu(page);
+  await page.getByTestId("changes-clear-baseline").click();
 }
 
 const CHANGES_PREFERENCES_KEY = "@paseo:changes-preferences";
@@ -1518,6 +1621,55 @@ test("Changes switches to Since baseline after a successful set baseline", async
   ).toContainText("Since baseline");
 });
 
+test("Changes clears a baseline and returns to the derived git mode", async ({ page }) => {
+  const workspace = await createWorkspaceWithCommittedDiff();
+  await openWorkspaceChangesSurface(page, workspace);
+
+  await setChangesBaseline(page);
+  await clearChangesBaseline(page);
+
+  const panel = page.getByTestId("working-diff-panel").filter({ visible: true });
+  await expect(panel.getByTestId("changes-diff-status-trigger")).toContainText("Committed");
+  await openChangesOptionsMenu(page);
+  await expect(page.getByTestId("changes-clear-baseline")).toHaveCount(0);
+});
+
+test("Changes shows Clearing baseline while the clear RPC is in flight", async ({ page }) => {
+  const workspace = await createWorkspaceWithCommittedDiff();
+  const held = await holdNextCheckpointClearRequest(page);
+  await openWorkspaceChangesSurface(page, workspace);
+
+  await setChangesBaseline(page);
+  await clearChangesBaseline(page);
+  await expect(page.getByTestId("changes-clear-baseline")).toHaveText("Clearing baseline…");
+  held.release();
+  await expect(
+    page
+      .getByTestId("working-diff-panel")
+      .filter({ visible: true })
+      .getByTestId("changes-diff-status-trigger"),
+  ).toContainText("Committed");
+});
+
+test("Changes retries a failed clear baseline from the in-panel error", async ({ page }) => {
+  const workspace = await createWorkspaceWithCommittedDiff();
+  await failNextCheckpointClearRequest(page);
+  await openWorkspaceChangesSurface(page, workspace);
+
+  await setChangesBaseline(page);
+  await clearChangesBaseline(page);
+  await page.keyboard.press("Escape");
+  const retryError = page.getByTestId("changes-retry-error");
+  await expect(retryError).toContainText("Couldn't clear baseline.");
+  await retryError.getByRole("button", { name: "Retry" }).click();
+  await expect(
+    page
+      .getByTestId("working-diff-panel")
+      .filter({ visible: true })
+      .getByTestId("changes-diff-status-trigger"),
+  ).toContainText("Committed");
+});
+
 test("Changes retries a failed set baseline from the in-panel error", async ({ page }) => {
   const workspace = await createWorkspaceWithCommittedDiff();
   await failNextCheckpointCreateRequest(page);
@@ -1643,6 +1795,22 @@ test("Changes shows the large-diff state for Latest turn", async ({ page }) => {
   await selectLatestTurn(page);
 
   await expect(page.getByTestId("diff-too-large")).toBeVisible();
+});
+
+test("Changes shows a failed baseline action above the large-diff state", async ({ page }) => {
+  await overrideTurnDiffResponse(page, {
+    checkpointCreateErrorMessage: "Couldn't set baseline.",
+    diffTooLarge: true,
+    turnState: "completed",
+  });
+  await openAgentChangesSurface(page);
+  await selectLatestTurn(page);
+  await expect(page.getByTestId("diff-too-large")).toBeVisible();
+
+  await setChangesBaseline(page);
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("changes-retry-error")).toContainText("Couldn't set baseline.");
+  await expect(page.getByTestId("diff-too-large")).toHaveCount(0);
 });
 
 test("Changes shows a retry error when a turn diff is unavailable", async ({ page }) => {

@@ -199,6 +199,20 @@ const ThemedListChevronsDownUp = withUnistyles(ListChevronsDownUp);
 const ThemedListChevronsUpDown = withUnistyles(ListChevronsUpDown);
 const ThemedMaximize2 = withUnistyles(Maximize2);
 const noopStateChange = () => {};
+
+function resolveChangesSurfaceState(
+  state: ChangesState | undefined,
+  onStateChange: ((state: ChangesState) => void) | undefined,
+): { instanceState: ChangesState; updateState: (state: ChangesState) => void } {
+  return {
+    instanceState: state ?? defaultChangesState,
+    updateState: onStateChange ?? noopStateChange,
+  };
+}
+
+function canUseSplitDiffLayout(isMobile: boolean): boolean {
+  return isWeb && !isMobile;
+}
 const ThemedChevronDown = withUnistyles(ChevronDown);
 const ThemedMoreHorizontal = withUnistyles(MoreHorizontal);
 const DIFF_OPTIONS_WHITESPACE_ICON = (
@@ -281,27 +295,37 @@ function resolveChangesFilePress(
   return host === "explorer" ? onChangesFilePress : undefined;
 }
 
-function useSetBaselineAction({
+function useBaselineActions({
   serverId,
   cwd,
   diffMode,
   onBaselineSet,
+  onBaselineCleared,
 }: {
   serverId: string;
   cwd: string;
   diffMode: ChangesCompareMode;
   onBaselineSet: () => void;
+  onBaselineCleared: () => void;
 }) {
   const { t } = useTranslation();
   const runSetCheckpoint = useCheckoutGitActionsStore((s) => s.setCheckpoint);
+  const runClearCheckpoint = useCheckoutGitActionsStore((s) => s.clearCheckpoint);
   const isSettingCheckpoint =
     useCheckoutGitActionsStore((s) =>
       s.getStatus({ serverId, cwd, actionId: "set-checkpoint" }),
     ) === "pending";
+  const isClearingCheckpoint =
+    useCheckoutGitActionsStore((s) =>
+      s.getStatus({ serverId, cwd, actionId: "clear-checkpoint" }),
+    ) === "pending";
   const actionContextKey = `${serverId}\u0000${cwd}\u0000${diffMode}`;
   const currentActionContextKey = useRef(actionContextKey);
+  const currentDiffMode = useRef(diffMode);
+  currentDiffMode.current = diffMode;
   const [actionError, setActionError] = useState<{
     contextKey: string;
+    action: "set" | "clear";
     message: string;
   } | null>(null);
   useEffect(() => {
@@ -312,7 +336,7 @@ function useSetBaselineAction({
     setActionError(null);
   }, []);
   const setBaseline = useCallback(() => {
-    if (isSettingCheckpoint) {
+    if (isSettingCheckpoint || isClearingCheckpoint) {
       return;
     }
     const startedInContext = actionContextKey;
@@ -325,19 +349,85 @@ function useSetBaselineAction({
         if (currentActionContextKey.current === startedInContext) {
           setActionError({
             contextKey: startedInContext,
+            action: "set",
             message:
               error instanceof Error ? error.message : t("workspace.git.diff.failedSetBaseline"),
           });
         }
       }
     })();
-  }, [actionContextKey, cwd, isSettingCheckpoint, onBaselineSet, runSetCheckpoint, serverId, t]);
+  }, [
+    actionContextKey,
+    cwd,
+    isClearingCheckpoint,
+    isSettingCheckpoint,
+    onBaselineSet,
+    runSetCheckpoint,
+    serverId,
+    t,
+  ]);
+  const clearBaseline = useCallback(() => {
+    if (isClearingCheckpoint || isSettingCheckpoint) {
+      return;
+    }
+    const startedInContext = actionContextKey;
+    setActionError(null);
+    void (async () => {
+      try {
+        await runClearCheckpoint({ serverId, cwd });
+        if (currentDiffMode.current === "checkpoint") {
+          onBaselineCleared();
+        }
+      } catch (error) {
+        if (currentActionContextKey.current === startedInContext) {
+          setActionError({
+            contextKey: startedInContext,
+            action: "clear",
+            message:
+              error instanceof Error ? error.message : t("workspace.git.diff.failedClearBaseline"),
+          });
+        }
+      }
+    })();
+  }, [
+    actionContextKey,
+    cwd,
+    isClearingCheckpoint,
+    isSettingCheckpoint,
+    onBaselineCleared,
+    runClearCheckpoint,
+    serverId,
+    t,
+  ]);
+  const currentActionError = actionError?.contextKey === actionContextKey ? actionError : null;
   return {
     isSettingCheckpoint,
-    actionError: actionError?.contextKey === actionContextKey ? actionError.message : null,
+    isClearingCheckpoint,
+    actionError: currentActionError,
     dismissActionError,
+    clearBaseline,
     setBaseline,
   };
+}
+
+function useDiffRetryAction(input: {
+  baselineAction: "set" | "clear" | null;
+  onSetBaseline: () => void;
+  onClearBaseline: () => void;
+  onRetryDiff: () => void;
+}): () => void {
+  const { baselineAction, onSetBaseline, onClearBaseline, onRetryDiff } = input;
+  return useCallback(() => {
+    if (baselineAction === "set") {
+      onSetBaseline();
+      return;
+    }
+    if (baselineAction === "clear") {
+      onClearBaseline();
+      return;
+    }
+    onRetryDiff();
+  }, [baselineAction, onClearBaseline, onRetryDiff, onSetBaseline]);
 }
 
 function resolveGitDiffErrorMessage(
@@ -535,6 +625,7 @@ interface ChangesToolbarProps {
   overflowToggleStyle: PressableStyleFn;
   refreshSupported: boolean;
   isSettingCheckpoint: boolean;
+  isClearingCheckpoint: boolean;
   selectedDiffStat: { additions: number; deletions: number } | null;
   serverId: string;
   workspaceId?: string | null;
@@ -547,6 +638,7 @@ interface ChangesToolbarProps {
   onSelectCheckpoint: () => void;
   onSelectTurn: () => void;
   onSetBaseline: () => void;
+  onClearBaseline: () => void;
   onToggleChangesTab: () => void;
   onToggleDesktopTree: () => void;
   onToggleHideWhitespace: () => void;
@@ -635,17 +727,66 @@ type ChangesOptionsMenuProps = Pick<
   | "overflowToggleStyle"
   | "refreshSupported"
   | "checkpointsEnabled"
+  | "hasCheckpointBaseline"
   | "isSettingCheckpoint"
+  | "isClearingCheckpoint"
   | "wrapLines"
   | "onCollapseAll"
   | "onExpandAll"
   | "onRefresh"
   | "onSetBaseline"
+  | "onClearBaseline"
   | "onToggleChangesTab"
   | "onToggleHideWhitespace"
   | "onToggleLayout"
   | "onToggleWrapLines"
 >;
+
+function BaselineMenuItems({
+  hasCheckpointBaseline,
+  isSettingCheckpoint,
+  isClearingCheckpoint,
+  onSetBaseline,
+  onClearBaseline,
+}: Pick<
+  ChangesOptionsMenuProps,
+  | "hasCheckpointBaseline"
+  | "isSettingCheckpoint"
+  | "isClearingCheckpoint"
+  | "onSetBaseline"
+  | "onClearBaseline"
+>) {
+  const { t } = useTranslation();
+  const baselineActionPending = isSettingCheckpoint || isClearingCheckpoint;
+  const setBaselineLabel = isSettingCheckpoint
+    ? t("workspace.git.diff.settingBaseline")
+    : t("workspace.git.diff.setBaseline");
+  const clearBaselineLabel = isClearingCheckpoint
+    ? t("workspace.git.diff.clearingBaseline")
+    : t("workspace.git.diff.clearBaseline");
+  return (
+    <>
+      <DropdownMenuItem
+        disabled={baselineActionPending}
+        closeOnSelect={false}
+        testID="changes-set-baseline"
+        onSelect={onSetBaseline}
+      >
+        {setBaselineLabel}
+      </DropdownMenuItem>
+      {hasCheckpointBaseline ? (
+        <DropdownMenuItem
+          disabled={baselineActionPending}
+          closeOnSelect={false}
+          testID="changes-clear-baseline"
+          onSelect={onClearBaseline}
+        >
+          {clearBaselineLabel}
+        </DropdownMenuItem>
+      ) : null}
+    </>
+  );
+}
 
 function ChangesOptionsMenu({
   allFilesCollapsed,
@@ -660,12 +801,15 @@ function ChangesOptionsMenu({
   overflowToggleStyle,
   refreshSupported,
   checkpointsEnabled,
+  hasCheckpointBaseline,
   isSettingCheckpoint,
+  isClearingCheckpoint,
   wrapLines,
   onCollapseAll,
   onExpandAll,
   onRefresh,
   onSetBaseline,
+  onClearBaseline,
   onToggleChangesTab,
   onToggleHideWhitespace,
   onToggleLayout,
@@ -688,9 +832,6 @@ function ChangesOptionsMenu({
   const refreshLabel = isRefreshing
     ? t("workspace.git.diff.refreshing")
     : t("workspace.git.diff.refresh");
-  const setBaselineLabel = isSettingCheckpoint
-    ? t("workspace.git.diff.settingBaseline")
-    : t("workspace.git.diff.setBaseline");
   const refreshIcon = useMemo(
     () =>
       isRefreshing ? (
@@ -784,14 +925,13 @@ function ChangesOptionsMenu({
               </DropdownMenuItem>
             ) : null}
             {checkpointsEnabled ? (
-              <DropdownMenuItem
-                disabled={isSettingCheckpoint}
-                closeOnSelect={false}
-                testID="changes-set-baseline"
-                onSelect={onSetBaseline}
-              >
-                {setBaselineLabel}
-              </DropdownMenuItem>
+              <BaselineMenuItems
+                hasCheckpointBaseline={hasCheckpointBaseline}
+                isSettingCheckpoint={isSettingCheckpoint}
+                isClearingCheckpoint={isClearingCheckpoint}
+                onSetBaseline={onSetBaseline}
+                onClearBaseline={onClearBaseline}
+              />
             ) : null}
           </>
         ) : null}
@@ -896,9 +1036,6 @@ function DiffBodyContent({
       </View>
     );
   }
-  if (diffTooLarge) {
-    return <DiffTooLargeState />;
-  }
   if (retryError) {
     return (
       <PullRequestPaneError
@@ -908,6 +1045,9 @@ function DiffBodyContent({
         onDismiss={retryError.onDismiss}
       />
     );
+  }
+  if (diffTooLarge) {
+    return <DiffTooLargeState />;
   }
   if (diffErrorMessage) {
     return (
@@ -1341,10 +1481,9 @@ export function ChangesSurface({
   const { settings: appSettings } = useAppSettings();
   const { t } = useTranslation();
   const isMobile = useIsCompactFormFactor();
-  const canUseSplitLayout = isWeb && !isMobile;
+  const canUseSplitLayout = canUseSplitDiffLayout(isMobile);
   const focusedAgentId = useFocusedChangesAgentId(serverId, workspaceId);
-  const instanceState = changesState ?? defaultChangesState;
-  const updateState = onStateChange ?? noopStateChange;
+  const { instanceState, updateState } = resolveChangesSurfaceState(changesState, onStateChange);
   const wrapLines = instanceState.wrapLines;
   const desktopTreeVisible = instanceState.treeVisible;
   const effectiveLayout = resolveDiffLayout(instanceState.layout, canUseSplitLayout);
@@ -1433,6 +1572,7 @@ export function ChangesSurface({
     diffMode,
     selectUncommitted: handleSelectUncommitted,
     selectBase: handleSelectBase,
+    selectDerivedGit: handleSelectDerivedGit,
     selectCheckpoint: handleSelectCheckpoint,
     selectTurn: handleSelectTurn,
     files,
@@ -1463,22 +1603,27 @@ export function ChangesSurface({
   });
   const {
     isSettingCheckpoint,
-    actionError: checkpointActionError,
-    dismissActionError: dismissCheckpointActionError,
+    isClearingCheckpoint,
+    actionError: baselineActionError,
+    dismissActionError: dismissBaselineActionError,
+    clearBaseline: handleClearBaseline,
     setBaseline: handleSetBaseline,
-  } = useSetBaselineAction({
+  } = useBaselineActions({
     serverId,
     cwd,
     diffMode,
     onBaselineSet: handleSelectCheckpoint,
+    onBaselineCleared: handleSelectDerivedGit,
   });
-  const handleRetryError = useCallback(() => {
-    if (checkpointActionError) {
-      handleSetBaseline();
-      return;
-    }
+  const handleRetryDiff = useCallback(() => {
     setQueryScope((current) => current + 1);
-  }, [checkpointActionError, handleSetBaseline]);
+  }, []);
+  const handleRetryError = useDiffRetryAction({
+    baselineAction: baselineActionError?.action ?? null,
+    onSetBaseline: handleSetBaseline,
+    onClearBaseline: handleClearBaseline,
+    onRetryDiff: handleRetryDiff,
+  });
   const {
     githubFeaturesEnabled,
     forge,
@@ -1659,19 +1804,19 @@ export function ChangesSurface({
   const retryError = useMemo(
     () =>
       computeCaptureRetryError({
-        actionError: checkpointActionError,
+        actionError: baselineActionError?.message ?? null,
         diffMode,
         diffPayloadError,
         turnState,
         unavailableMessage: t("workspace.git.diff.turnDiffUnavailable"),
         onRetry: handleRetryError,
-        onDismissActionError: dismissCheckpointActionError,
+        onDismissActionError: dismissBaselineActionError,
       }),
     [
-      checkpointActionError,
+      baselineActionError?.message,
       diffMode,
       diffPayloadError,
-      dismissCheckpointActionError,
+      dismissBaselineActionError,
       handleRetryError,
       t,
       turnState,
@@ -1787,6 +1932,7 @@ export function ChangesSurface({
           overflowToggleStyle={overflowToggleStyle}
           refreshSupported={refreshSupported}
           isSettingCheckpoint={isSettingCheckpoint}
+          isClearingCheckpoint={isClearingCheckpoint}
           selectedDiffStat={selectedDiffStat}
           serverId={serverId}
           workspaceId={workspaceId}
@@ -1799,6 +1945,7 @@ export function ChangesSurface({
           onSelectCheckpoint={handleSelectCheckpoint}
           onSelectTurn={handleSelectTurn}
           onSetBaseline={handleSetBaseline}
+          onClearBaseline={handleClearBaseline}
           onToggleChangesTab={handleToggleChangesTab}
           onToggleDesktopTree={handleToggleDesktopTree}
           onToggleHideWhitespace={handleToggleHideWhitespace}

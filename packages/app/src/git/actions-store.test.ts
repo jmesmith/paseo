@@ -183,6 +183,65 @@ describe("checkout-git-actions-store", () => {
     ).toBe("idle");
   });
 
+  it("tracks a clear-baseline RPC through pending and success", async () => {
+    const deferred = createDeferred<{
+      success: boolean;
+      error: null;
+    }>();
+    const client = {
+      clearCheckoutCheckpoint: vi.fn(() => deferred.promise),
+    };
+    useSessionStore.setState((state) => ({
+      ...state,
+      sessions: {
+        ...state.sessions,
+        [serverId]: { client } as unknown as (typeof state.sessions)[string],
+      },
+    }));
+
+    const clear = useCheckoutGitActionsStore.getState().clearCheckpoint({ serverId, cwd });
+    expect(
+      useCheckoutGitActionsStore
+        .getState()
+        .getStatus({ serverId, cwd, actionId: "clear-checkpoint" }),
+    ).toBe("pending");
+
+    deferred.resolve({ success: true, error: null });
+    await clear;
+
+    expect(client.clearCheckoutCheckpoint).toHaveBeenCalledWith(cwd);
+    expect(
+      useCheckoutGitActionsStore
+        .getState()
+        .getStatus({ serverId, cwd, actionId: "clear-checkpoint" }),
+    ).toBe("success");
+  });
+
+  it("surfaces a clear-baseline error and returns to idle", async () => {
+    const client = {
+      clearCheckoutCheckpoint: vi.fn(async () => ({
+        success: false,
+        error: { message: "baseline clear failed" },
+      })),
+    };
+    useSessionStore.setState((state) => ({
+      ...state,
+      sessions: {
+        ...state.sessions,
+        [serverId]: { client } as unknown as (typeof state.sessions)[string],
+      },
+    }));
+
+    await expect(
+      useCheckoutGitActionsStore.getState().clearCheckpoint({ serverId, cwd }),
+    ).rejects.toThrow("baseline clear failed");
+    expect(
+      useCheckoutGitActionsStore
+        .getState()
+        .getStatus({ serverId, cwd, actionId: "clear-checkpoint" }),
+    ).toBe("idle");
+  });
+
   it("discards selected paths through the shared checkout action workflow", async () => {
     const checkoutDiscardChanges = vi.fn(async () => ({ success: true, error: null }));
     const client = { checkoutDiscardChanges };
