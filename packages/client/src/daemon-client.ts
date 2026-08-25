@@ -44,6 +44,7 @@ import type {
   CheckoutPushResponse,
   CheckoutRefreshResponse,
   CheckoutCheckpointCreateResponse,
+  CheckoutCheckpointClearResponse,
   CheckoutPrCreateResponse,
   CheckoutPrMergeResponse,
   CheckoutPrMergeMethod,
@@ -406,6 +407,7 @@ type CheckoutPullPayload = CheckoutPullResponse["payload"];
 type CheckoutPushPayload = CheckoutPushResponse["payload"];
 type CheckoutRefreshPayload = CheckoutRefreshResponse["payload"];
 type CheckoutCheckpointCreatePayload = CheckoutCheckpointCreateResponse["payload"];
+type CheckoutCheckpointClearPayload = CheckoutCheckpointClearResponse["payload"];
 type CheckoutDiffCompare = z.infer<typeof CheckoutDiffCompareSchema>;
 type CheckoutPrCreatePayload = CheckoutPrCreateResponse["payload"];
 type CheckoutPrMergePayload = CheckoutPrMergeResponse["payload"];
@@ -3934,6 +3936,19 @@ export class DaemonClient {
       requestId,
       message: {
         type: "checkout.checkpoint.create.request",
+        cwd,
+      },
+    });
+  }
+
+  async clearCheckoutCheckpoint(
+    cwd: string,
+    requestId?: string,
+  ): Promise<CheckoutCheckpointClearPayload> {
+    return this.sendNamespacedCorrelatedSessionRequest<"checkout.checkpoint.clear.response">({
+      requestId,
+      message: {
+        type: "checkout.checkpoint.clear.request",
         cwd,
       },
     });

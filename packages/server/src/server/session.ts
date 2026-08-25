@@ -2355,6 +2355,8 @@ export class Session {
         return this.checkoutSession.handleCommitFileDiffRequest(msg);
       case "checkout.checkpoint.create.request":
         return this.checkoutSession.handleCheckpointCreateRequest(msg);
+      case "checkout.checkpoint.clear.request":
+        return this.checkoutSession.handleCheckpointClearRequest(msg);
       case "validate_branch_request":
         return this.checkoutSession.handleValidateBranchRequest(msg);
       case "branch_suggestions_request":

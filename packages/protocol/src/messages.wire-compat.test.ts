@@ -5,10 +5,14 @@ import {
   AgentTimelineItemPayloadSchema,
   AgentTurnsListRequestMessageSchema,
   AgentTurnsListResponseMessageSchema,
+  CheckoutCheckpointClearRequestSchema,
+  CheckoutCheckpointClearResponseSchema,
   CheckoutCheckpointCreateRequestSchema,
   CheckoutCheckpointCreateResponseSchema,
   CheckoutStatusResponseSchema,
   ServerInfoStatusPayloadSchema,
+  SessionInboundMessageSchema,
+  SessionOutboundMessageSchema,
   SubscribeCheckoutDiffRequestSchema,
   SubscribeCheckoutDiffResponseSchema,
   WSHelloMessageSchema,
@@ -417,6 +421,26 @@ describe("wire schema compatibility", () => {
       },
     });
     expect(failure.payload.error?.code).toBe("NOT_GIT_REPO");
+  });
+
+  test("checkpoint clear request/response round-trip through the session unions", () => {
+    const request = CheckoutCheckpointClearRequestSchema.parse({
+      type: "checkout.checkpoint.clear.request",
+      cwd: "/repo",
+      requestId: "req-clear",
+    });
+    expect(SessionInboundMessageSchema.parse(request)).toEqual(request);
+
+    const response = CheckoutCheckpointClearResponseSchema.parse({
+      type: "checkout.checkpoint.clear.response",
+      payload: {
+        cwd: "/repo",
+        success: true,
+        error: null,
+        requestId: "req-clear",
+      },
+    });
+    expect(SessionOutboundMessageSchema.parse(response)).toEqual(response);
   });
 
   test("agent turns list accepts open outcome strings old apps cannot anticipate", () => {

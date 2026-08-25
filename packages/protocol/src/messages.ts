@@ -2221,6 +2221,22 @@ export const CheckoutCheckpointCreateResponseSchema = z.object({
   }),
 });
 
+export const CheckoutCheckpointClearRequestSchema = z.object({
+  type: z.literal("checkout.checkpoint.clear.request"),
+  cwd: z.string(),
+  requestId: z.string(),
+});
+
+export const CheckoutCheckpointClearResponseSchema = z.object({
+  type: z.literal("checkout.checkpoint.clear.response"),
+  payload: z.object({
+    cwd: z.string(),
+    success: z.boolean(),
+    error: CheckoutErrorSchema.nullable(),
+    requestId: z.string(),
+  }),
+});
+
 const GitHubRepoSegmentSchema = z.string().regex(/^[A-Za-z0-9._-]+$/);
 
 const CheckoutCheckDetailsRequestPayloadSchema = z.object({
@@ -3116,6 +3132,7 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   CheckoutCommitsListRequestSchema,
   CheckoutCommitFileDiffRequestSchema,
   CheckoutCheckpointCreateRequestSchema,
+  CheckoutCheckpointClearRequestSchema,
   CheckoutForgeGetCheckDetailsRequestSchema,
   CheckoutGithubGetCheckDetailsRequestSchema,
   CheckoutPrStatusRequestSchema,
@@ -6371,6 +6388,7 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   CheckoutCommitsListResponseSchema,
   CheckoutCommitFileDiffResponseSchema,
   CheckoutCheckpointCreateResponseSchema,
+  CheckoutCheckpointClearResponseSchema,
   CheckoutForgeGetCheckDetailsResponseSchema,
   CheckoutGithubGetCheckDetailsResponseSchema,
   CheckoutPrStatusResponseSchema,
@@ -6735,6 +6753,8 @@ export type CheckoutCheckpointCreateRequest = z.infer<typeof CheckoutCheckpointC
 export type CheckoutCheckpointCreateResponse = z.infer<
   typeof CheckoutCheckpointCreateResponseSchema
 >;
+export type CheckoutCheckpointClearRequest = z.infer<typeof CheckoutCheckpointClearRequestSchema>;
+export type CheckoutCheckpointClearResponse = z.infer<typeof CheckoutCheckpointClearResponseSchema>;
 export type ParsedDiffFile = z.infer<typeof ParsedDiffFileSchema>;
 export type CheckoutPrCreateRequest = z.infer<typeof CheckoutPrCreateRequestSchema>;
 export type CheckoutPrCreateResponse = z.infer<typeof CheckoutPrCreateResponseSchema>;

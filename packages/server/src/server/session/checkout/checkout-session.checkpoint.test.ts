@@ -262,6 +262,48 @@ describe("CheckoutSession manual baselines", () => {
     expect(refs).toHaveLength(1);
   });
 
+  test("clears the baseline record and releases its capture", async () => {
+    writeFileSync(join(repo, "baseline.txt"), "captured\n");
+    await checkout.handleCheckpointCreateRequest({
+      type: "checkout.checkpoint.create.request",
+      cwd: repo,
+      requestId: "create-before-clear",
+    });
+
+    await checkout.handleCheckpointClearRequest({
+      type: "checkout.checkpoint.clear.request",
+      cwd: repo,
+      requestId: "clear",
+    });
+
+    expect(emitted[1]).toEqual({
+      type: "checkout.checkpoint.clear.response",
+      payload: {
+        cwd: repo,
+        success: true,
+        error: null,
+        requestId: "clear",
+      },
+    });
+    expect(git(repo, ["for-each-ref", "--format=%(refname)", "refs/paseo/srv_test"])).toBe("");
+    expect(snapshotReads).toEqual([
+      { force: true, includeForge: false, reason: "checkpoint-created" },
+      { force: true, includeForge: false, reason: "checkpoint-cleared" },
+    ]);
+
+    await checkout.handleStatusRequest({
+      type: "checkout_status_request",
+      cwd: repo,
+      requestId: "status-after-clear",
+    });
+    const statusResponse = emitted[2];
+    expect(statusResponse?.type).toBe("checkout_status_response");
+    if (!statusResponse || statusResponse.type !== "checkout_status_response") {
+      throw new Error("Expected checkout status response");
+    }
+    expect(statusResponse.payload.checkpointBaseline).toBeUndefined();
+  });
+
   test("includes a new baseline in live checkout status updates", async () => {
     writeFileSync(join(repo, "baseline.txt"), "captured\n");
     await checkout.handleCheckpointCreateRequest({

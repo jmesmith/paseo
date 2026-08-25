@@ -8,6 +8,7 @@ import type {
   BranchSuggestionsRequest,
   CheckoutCommitsListRequest,
   CheckoutCommitFileDiffRequest,
+  CheckoutCheckpointClearRequest,
   CheckoutCheckpointCreateRequest,
   CheckoutRefreshRequest,
   CheckoutRenameBranchRequest,
@@ -387,6 +388,51 @@ export class CheckoutSession {
           cwd,
           treeOid: null,
           capturedAt: null,
+          error: toCheckoutError(error),
+          requestId,
+        },
+      });
+    }
+  }
+
+  async handleCheckpointClearRequest(msg: CheckoutCheckpointClearRequest): Promise<void> {
+    const { cwd, requestId } = msg;
+    const resolvedCwd = expandTilde(cwd);
+
+    try {
+      const identity = await this.resolveBaselineIdentity(resolvedCwd);
+      const previous = await this.baselineStore.clear(identity);
+      if (previous) {
+        await releaseWorktreeCapture(previous).catch((error) => {
+          this.logger.warn(
+            { err: error, refName: previous.refName },
+            "Failed to release cleared checkpoint capture",
+          );
+        });
+      }
+      this.host.emit({
+        type: "checkout.checkpoint.clear.response",
+        payload: { cwd, success: true, error: null, requestId },
+      });
+      this.checkoutDiffManager.scheduleRefreshForCwd(resolvedCwd);
+      await this.workspaceGitService
+        .getSnapshot(resolvedCwd, {
+          force: true,
+          includeForge: false,
+          reason: "checkpoint-cleared",
+        })
+        .catch((error) => {
+          this.logger.warn(
+            { err: error, cwd: resolvedCwd },
+            "Failed to refresh checkout status after checkpoint clear",
+          );
+        });
+    } catch (error) {
+      this.host.emit({
+        type: "checkout.checkpoint.clear.response",
+        payload: {
+          cwd,
+          success: false,
           error: toCheckoutError(error),
           requestId,
         },

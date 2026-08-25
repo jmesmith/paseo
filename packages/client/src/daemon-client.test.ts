@@ -4363,6 +4363,46 @@ test("drops a checkpoint subscription after reconnecting without checkpoints", a
   await expectCaptureSubscriptionDroppedOnDowngrade({ mode: "checkpoint" }, "checkoutCheckpoints");
 });
 
+test("clears a checkout checkpoint through its namespaced RPC", async () => {
+  const mock = createMockTransport();
+  const client = new DaemonClient({
+    url: "ws://test",
+    clientId: "clsk_unit_test",
+    reconnect: { enabled: false },
+    transportFactory: () => mock.transport,
+  });
+  clients.push(client);
+
+  const connectPromise = client.connect();
+  mock.triggerOpen({ features: { checkoutCheckpoints: true } });
+  await connectPromise;
+
+  const promise = client.clearCheckoutCheckpoint("/tmp/project", "req-clear");
+  expect(parseSentFrame(mock.sent[0])).toEqual({
+    type: "checkout.checkpoint.clear.request",
+    cwd: "/tmp/project",
+    requestId: "req-clear",
+  });
+
+  mock.triggerMessage(
+    wrapSessionMessage({
+      type: "checkout.checkpoint.clear.response",
+      payload: {
+        cwd: "/tmp/project",
+        success: true,
+        error: null,
+        requestId: "req-clear",
+      },
+    }),
+  );
+  await expect(promise).resolves.toEqual({
+    cwd: "/tmp/project",
+    success: true,
+    error: null,
+    requestId: "req-clear",
+  });
+});
+
 test("fetches agents via RPC with filters, sort, and pagination", async () => {
   const logger = createMockLogger();
   const mock = createMockTransport();
