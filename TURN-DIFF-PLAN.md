@@ -121,7 +121,7 @@ when focus later changes.
 The directory-backed query key includes the workspace-owned selector:
 
 ```text
-[checkoutDiff, serverId, cwd, mode, baseRef, ignoreWhitespace, agentId, turnId-or-latest]
+[checkoutDiff, serverId, cwd, mode, baseRef, ignoreWhitespace, agentId, turnId-or-latest, checkpointTreeOid]
 ```
 
 Review drafts, review attachments, and discard actions remain available only for `uncommitted` and
@@ -134,8 +134,12 @@ The protocol contains:
 - optional feature flags `checkoutCheckpoints`, `turnDiffs`, and `turnDiffHistory`, each tagged with
   the same removal date, 2027-02-24;
 - `subscribe_checkout_diff_request.compare` modes `uncommitted`, `base`, `checkpoint`, and `turn`,
-  with optional `baseRef` on `uncommitted` and `base`, required `agentId` on `turn`, optional
-  `turnId` on `turn`, and optional `ignoreWhitespace` on every mode;
+  with optional `baseRef` on `uncommitted` and `base`, optional `treeOid` on `checkpoint`, required
+  `agentId` on `turn`, optional `turnId` on `turn`, and optional `ignoreWhitespace` on every mode. A
+  supplied checkpoint tree is honored after Git verifies it exists; omission resolves the current
+  baseline;
+- optional `baseTreeOid` on checkout diff subscription responses and updates, which echoes the
+  resolved left-side tree for `checkpoint` and `turn` comparisons;
 - optional open-string `turnState` on checkout diff subscription responses and updates;
 - optional `checkpointBaseline: { treeOid, capturedAt }` on checkout status responses and updates;
 - `checkout.checkpoint.create.request/response`;
