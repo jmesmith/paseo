@@ -7,8 +7,8 @@ import { expect, test } from "vitest";
 import { captureWorktree } from "./turn-diff/capture.js";
 import { WorkspaceGitServiceImpl } from "./workspace-git-service.js";
 
-test("workspace Git diff cache separates capture trees", async () => {
-  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "workspace-git-capture-cache-")));
+test("workspace Git diff cache separates tree pairs", async () => {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "workspace-git-tree-cache-")));
   const repo = join(root, "repo");
   const paseoHome = join(root, "paseo-home");
   mkdirSync(repo);
@@ -21,36 +21,44 @@ test("workspace Git diff cache separates capture trees", async () => {
   });
 
   try {
-    const firstCapture = await captureWorktree({
+    const first = await captureWorktree({
       cwd: repo,
       paseoHome,
       serverId: "srv_test",
       captureId: "cache-1",
     });
-    expect(firstCapture.status).toBe("captured");
-    if (firstCapture.status !== "captured") {
-      throw new Error(firstCapture.error);
-    }
+    expect(first.status).toBe("captured");
+    if (first.status !== "captured") throw new Error(first.error);
     writeFileSync(join(repo, "captured.txt"), "version two\n");
-    const secondCapture = await captureWorktree({
+    const second = await captureWorktree({
       cwd: repo,
       paseoHome,
       serverId: "srv_test",
       captureId: "cache-2",
     });
-    expect(secondCapture.status).toBe("captured");
-    if (secondCapture.status !== "captured") {
-      throw new Error(secondCapture.error);
-    }
+    expect(second.status).toBe("captured");
+    if (second.status !== "captured") throw new Error(second.error);
     writeFileSync(join(repo, "captured.txt"), "version three\n");
+    const target = await captureWorktree({
+      cwd: repo,
+      paseoHome,
+      serverId: "srv_test",
+      captureId: "cache-target",
+    });
+    expect(target.status).toBe("captured");
+    if (target.status !== "captured") throw new Error(target.error);
 
     const firstDiff = await service.getCheckoutDiff(repo, {
-      mode: "uncommitted",
-      capture: firstCapture,
+      mode: "base",
+      baseRef: first.treeOid,
+      targetRef: target.treeOid,
+      includeUntracked: false,
     });
     const secondDiff = await service.getCheckoutDiff(repo, {
-      mode: "uncommitted",
-      capture: secondCapture,
+      mode: "base",
+      baseRef: second.treeOid,
+      targetRef: target.treeOid,
+      includeUntracked: false,
     });
 
     expect(firstDiff.diff).toContain("-version one");

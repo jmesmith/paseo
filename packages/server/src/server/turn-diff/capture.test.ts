@@ -21,6 +21,7 @@ import {
 import {
   captureWorktree,
   captureWorktreeNow,
+  getCaptureIndexPath,
   listCaptureIndexIdentities,
   type CaptureRuntime,
   TURN_DIFF_CAPTURE_TIMEOUT_MS,
@@ -146,9 +147,10 @@ describe("turn diff capture", () => {
     expect(git(repo, ["show", `${result.treeOid}:tracked.txt`])).toBe("worktree");
     expect(git(repo, ["show", `${result.treeOid}:untracked.txt`])).toBe("untracked");
     expect(git(repo, ["rev-parse", result.refName])).toBe(result.treeOid);
-    expect(result.indexPath.startsWith(join(paseoHome, "turn-diffs", "indexes"))).toBe(true);
-    expect(result.indexPath.startsWith(repo)).toBe(false);
-    expect(existsSync(result.indexPath)).toBe(true);
+    const indexPath = getCaptureIndexPath({ paseoHome, ...result });
+    expect(indexPath.startsWith(join(paseoHome, "turn-diffs", "indexes"))).toBe(true);
+    expect(indexPath.startsWith(repo)).toBe(false);
+    expect(existsSync(indexPath)).toBe(true);
     await expect(listCaptureIndexIdentities(paseoHome)).resolves.toEqual([
       { gitCommonDir: realpathSync.native(join(repo, ".git")), worktreeRoot: repo },
     ]);
@@ -337,7 +339,7 @@ describe("turn diff capture", () => {
       reason: "git_error",
       error: "injected add failure",
     });
-    expect(existsSync(first.indexPath)).toBe(false);
+    expect(existsSync(getCaptureIndexPath({ paseoHome, ...first }))).toBe(false);
   });
 
   test("reports queued and running deadline failures without real timers", async () => {

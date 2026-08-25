@@ -7,7 +7,6 @@ import { parseGitHubRemoteIdentity, parseGitRemoteLocation } from "@getpaseo/pro
 import { maxBase64EncryptedPlaintextByteLength } from "@getpaseo/relay";
 import type { Logger } from "pino";
 import type { ParsedDiffFile } from "../server/utils/diff-highlighter.js";
-import { type CaptureContext, withCaptureIndex } from "../server/turn-diff/capture.js";
 import {
   highlightDiffWithFileContent,
   parseAndHighlightDiff,
@@ -202,17 +201,14 @@ interface CheckoutDiffRefs {
   baseRef: string;
   targetRef?: string;
   includeUntracked: boolean;
-  indexPath?: string;
 }
 
 function getCheckoutDiffRefArgs(refs: CheckoutDiffRefs): string[] {
   return [refs.baseRef, ...(refs.targetRef ? [refs.targetRef] : [])];
 }
 
-function getCheckoutDiffEnv(refs: CheckoutDiffRefs) {
-  return refs.indexPath
-    ? { ...READ_ONLY_GIT_ENV, GIT_INDEX_FILE: refs.indexPath }
-    : READ_ONLY_GIT_ENV;
+function getCheckoutDiffEnv() {
+  return READ_ONLY_GIT_ENV;
 }
 
 function normalizeBranchSuggestionName(raw: string): string | null {
@@ -521,7 +517,7 @@ async function listCheckoutFileChanges(
       ignoreWhitespace,
       extra: ["--name-status", ...getCheckoutDiffRefArgs(refs)],
     }),
-    { cwd, envOverlay: getCheckoutDiffEnv(refs) },
+    { cwd, envOverlay: getCheckoutDiffEnv() },
   );
   for (const line of nameStatusOut
     .split("\n")
@@ -563,7 +559,7 @@ async function listCheckoutFileChanges(
       ["ls-files", "--others", "--exclude-standard"],
       {
         cwd,
-        envOverlay: getCheckoutDiffEnv(refs),
+        envOverlay: getCheckoutDiffEnv(),
       },
     );
     for (const file of untrackedOut
@@ -669,7 +665,7 @@ async function getTrackedNumstatByPath(
     }),
     {
       cwd,
-      envOverlay: getCheckoutDiffEnv(refs),
+      envOverlay: getCheckoutDiffEnv(),
       maxOutputBytes: TRACKED_DIFF_NUMSTAT_MAX_BYTES,
       acceptExitCodes: [0],
     },
@@ -727,7 +723,7 @@ async function getTrackedDiffTextForPath(input: {
     }),
     {
       cwd: input.cwd,
-      envOverlay: getCheckoutDiffEnv(input.refsForDiff),
+      envOverlay: getCheckoutDiffEnv(),
       maxOutputBytes: PER_FILE_DIFF_MAX_BYTES,
     },
   );
@@ -839,7 +835,6 @@ export interface CheckoutDiffCompare {
   includeUntracked?: boolean;
   ignoreWhitespace?: boolean;
   includeStructured?: boolean;
-  capture?: CaptureContext;
 }
 
 export interface MergeToBaseOptions {
@@ -3227,13 +3222,6 @@ async function resolveCheckoutDiffRefs(
       includeUntracked: compare.includeUntracked === true,
     };
   }
-  if (compare.capture) {
-    return {
-      baseRef: compare.capture.treeOid,
-      includeUntracked: true,
-      indexPath: compare.capture.indexPath,
-    };
-  }
   if (compare.mode === "uncommitted") {
     return { baseRef: "HEAD", includeUntracked: true };
   }
@@ -3374,9 +3362,6 @@ export async function getCheckoutDiff(
   context?: CheckoutContext,
 ): Promise<CheckoutDiffResult> {
   await requireGitRepo(cwd);
-  if (compare.capture) {
-    return withCaptureIndex(compare.capture, () => computeCheckoutDiff(cwd, compare, context));
-  }
   return computeCheckoutDiff(cwd, compare, context);
 }
 

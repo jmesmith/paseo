@@ -749,17 +749,10 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
       ...(options.mode === "base" && options.baseRef !== undefined
         ? { baseRef: options.baseRef }
         : {}),
+      ...(options.targetRef !== undefined ? { targetRef: options.targetRef } : {}),
+      ...(options.includeUntracked === true ? { includeUntracked: true } : {}),
       ...(options.ignoreWhitespace === true ? { ignoreWhitespace: true } : {}),
       ...(options.includeStructured === true ? { includeStructured: true } : {}),
-      ...(options.capture
-        ? {
-            capture: {
-              treeOid: options.capture.treeOid,
-              indexPath: options.capture.indexPath,
-              worktreeRoot: options.capture.worktreeRoot,
-            },
-          }
-        : {}),
     };
   }
 
@@ -771,7 +764,8 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
       cwd,
       options.mode,
       options.mode === "base" ? (options.baseRef ?? null) : null,
-      options.capture?.treeOid ?? null,
+      options.targetRef ?? null,
+      options.includeUntracked === true,
       options.ignoreWhitespace === true,
       options.includeStructured === true,
     ]);

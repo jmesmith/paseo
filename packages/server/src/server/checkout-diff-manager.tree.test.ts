@@ -22,8 +22,8 @@ function changedLines(subscription: CheckoutDiffSubscription): Array<["add" | "r
   return lines;
 }
 
-test("capture trees use separate checkout diff watch targets", async () => {
-  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "checkout-diff-captures-")));
+test("captured start trees use separate tree-to-tree diff targets", async () => {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "checkout-diff-trees-")));
   const repo = join(root, "repo");
   const paseoHome = join(root, "paseo-home");
   mkdirSync(repo);
@@ -36,9 +36,7 @@ test("capture trees use separate checkout diff watch targets", async () => {
     captureId: "target-1",
   });
   expect(firstCapture.status).toBe("captured");
-  if (firstCapture.status !== "captured") {
-    throw new Error(firstCapture.error);
-  }
+  if (firstCapture.status !== "captured") throw new Error(firstCapture.error);
   writeFileSync(join(repo, "captured.txt"), "version two\n");
   const secondCapture = await captureWorktree({
     cwd: repo,
@@ -47,13 +45,13 @@ test("capture trees use separate checkout diff watch targets", async () => {
     captureId: "target-2",
   });
   expect(secondCapture.status).toBe("captured");
-  if (secondCapture.status !== "captured") {
-    throw new Error(secondCapture.error);
-  }
+  if (secondCapture.status !== "captured") throw new Error(secondCapture.error);
   writeFileSync(join(repo, "captured.txt"), "version three\n");
 
+  const compares: Parameters<typeof getCheckoutDiff>[1][] = [];
   const workspaceGitService = {
     getCheckoutDiff(cwd: string, compare: Parameters<typeof getCheckoutDiff>[1]) {
+      compares.push(compare);
       return getCheckoutDiff(cwd, compare);
     },
     getSnapshot: async () => {
@@ -71,11 +69,18 @@ test("capture trees use separate checkout diff watch targets", async () => {
 
   try {
     const first = await manager.subscribe(
-      { cwd: repo, compare: { mode: "uncommitted", capture: firstCapture } },
+      {
+        cwd: repo,
+        compare: {
+          mode: "turn",
+          startTreeOid: firstCapture.treeOid,
+          ignoreWhitespace: true,
+        },
+      },
       () => {},
     );
     const second = await manager.subscribe(
-      { cwd: repo, compare: { mode: "uncommitted", capture: secondCapture } },
+      { cwd: repo, compare: { mode: "turn", startTreeOid: secondCapture.treeOid } },
       () => {},
     );
 
@@ -88,6 +93,20 @@ test("capture trees use separate checkout diff watch targets", async () => {
       ["add", "version three"],
     ]);
     expect(manager.getMetrics().checkoutDiffTargetCount).toBe(2);
+    expect(compares).toEqual([
+      expect.objectContaining({
+        baseRef: firstCapture.treeOid,
+        targetRef: expect.any(String),
+        includeUntracked: false,
+        ignoreWhitespace: true,
+      }),
+      expect.objectContaining({
+        baseRef: secondCapture.treeOid,
+        targetRef: expect.any(String),
+        includeUntracked: false,
+        ignoreWhitespace: false,
+      }),
+    ]);
     first.unsubscribe();
     second.unsubscribe();
   } finally {

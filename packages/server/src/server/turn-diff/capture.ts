@@ -75,7 +75,6 @@ interface CaptureTreeInput {
 
 interface CaptureTreeResult {
   treeOid: string;
-  indexPath: string;
   captureCompletedAt: number;
 }
 
@@ -103,13 +102,12 @@ const defaultCaptureRuntime: CaptureRuntime = {
 const captureQueues = new Map<string, CaptureQueue>();
 const nowCaptures = new Map<string, Promise<EphemeralWorktreeCaptureResult>>();
 
-export interface CaptureContext {
+interface CapturedTree {
   treeOid: string;
-  indexPath: string;
   worktreeRoot: string;
 }
 
-export interface WorktreeCapture extends CaptureContext {
+export interface WorktreeCapture extends CapturedTree {
   status: "captured";
   refName: string;
   gitCommonDir: string;
@@ -117,7 +115,7 @@ export interface WorktreeCapture extends CaptureContext {
   captureCompletedAt: number;
 }
 
-export interface EphemeralWorktreeCapture extends CaptureContext {
+export interface EphemeralWorktreeCapture extends CapturedTree {
   status: "captured";
   gitCommonDir: string;
   captureStartedAt: number;
@@ -625,7 +623,7 @@ async function captureTree(input: CaptureTreeInput): Promise<CaptureTreeResult> 
       gitCommonDir: input.identity.gitCommonDir,
       worktreeRoot: input.identity.worktreeRoot,
     });
-    return { treeOid, indexPath, captureCompletedAt: input.runtime.now() };
+    return { treeOid, captureCompletedAt: input.runtime.now() };
   } catch (error) {
     await invalidateCaptureIndex(indexPath);
     throw error;
@@ -652,24 +650,6 @@ async function waitForSharedNowCapture(
         return undefined;
       },
     );
-  });
-}
-
-export function withCaptureIndex<T>(
-  capture: CaptureContext,
-  operation: () => Promise<T>,
-): Promise<T> {
-  return enqueueCapture({
-    worktreeRoot: capture.worktreeRoot,
-    lane: "now",
-    signal: new AbortController().signal,
-    operation: async () => {
-      await runGitCommand(["read-tree", capture.treeOid], {
-        cwd: capture.worktreeRoot,
-        envOverlay: { GIT_INDEX_FILE: capture.indexPath, LC_ALL: "C" },
-      });
-      return operation();
-    },
   });
 }
 
@@ -740,7 +720,6 @@ export async function captureWorktree(input: CaptureWorktreeInput): Promise<Work
     return {
       status: "captured",
       treeOid: tree.treeOid,
-      indexPath: tree.indexPath,
       refName,
       worktreeRoot: identity.worktreeRoot,
       gitCommonDir: identity.gitCommonDir,
@@ -793,7 +772,6 @@ export async function captureWorktreeNow(
         return {
           status: "captured",
           treeOid: tree.treeOid,
-          indexPath: tree.indexPath,
           worktreeRoot: identity.worktreeRoot,
           gitCommonDir: identity.gitCommonDir,
           captureStartedAt: attempt.startedAt,

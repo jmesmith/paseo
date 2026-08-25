@@ -176,7 +176,6 @@ export class CheckoutDiffManager {
       return {
         mode: "uncommitted",
         ignoreWhitespace,
-        ...(compare.capture ? { capture: compare.capture } : {}),
       };
     }
     const trimmedBaseRef = compare.baseRef?.trim();
@@ -184,14 +183,16 @@ export class CheckoutDiffManager {
       return {
         mode: "base",
         baseRef: trimmedBaseRef,
+        ...(compare.targetRef ? { targetRef: compare.targetRef } : {}),
+        ...(compare.includeUntracked === true ? { includeUntracked: true } : {}),
         ignoreWhitespace,
-        ...(compare.capture ? { capture: compare.capture } : {}),
       };
     }
     return {
       mode: "base",
+      ...(compare.targetRef ? { targetRef: compare.targetRef } : {}),
+      ...(compare.includeUntracked === true ? { includeUntracked: true } : {}),
       ignoreWhitespace,
-      ...(compare.capture ? { capture: compare.capture } : {}),
     };
   }
 
@@ -208,7 +209,7 @@ export class CheckoutDiffManager {
       cwd,
       compare.mode,
       compare.mode === "base" ? (compare.baseRef ?? "") : "",
-      compare.capture?.treeOid ?? "",
+      compare.mode === "base" ? (compare.targetRef ?? "") : "",
       compare.ignoreWhitespace === true,
     ]);
   }
@@ -323,7 +324,6 @@ export class CheckoutDiffManager {
           baseRef: compare.baseRef,
           targetRef: compare.targetRef,
           includeUntracked: compare.includeUntracked,
-          capture: compare.capture,
           ignoreWhitespace: compare.ignoreWhitespace,
           includeStructured: true,
         };

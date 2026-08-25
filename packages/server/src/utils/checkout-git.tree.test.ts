@@ -3,11 +3,11 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "vitest";
-import { captureWorktree } from "../server/turn-diff/capture.js";
+import { captureWorktree, captureWorktreeNow } from "../server/turn-diff/capture.js";
 import { getCheckoutDiff } from "./checkout-git.js";
 
-test("a formerly untracked captured file is modified rather than deleted", async () => {
-  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "checkout-git-capture-")));
+test("a formerly untracked captured file is modified in a tree-to-tree diff", async () => {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "checkout-git-trees-")));
   const repo = join(root, "repo");
   const paseoHome = join(root, "paseo-home");
   mkdirSync(repo);
@@ -15,21 +15,24 @@ test("a formerly untracked captured file is modified rather than deleted", async
   writeFileSync(join(repo, "new-at-capture.txt"), "before\n");
 
   try {
-    const capture = await captureWorktree({
+    const start = await captureWorktree({
       cwd: repo,
       paseoHome,
       serverId: "srv_test",
       captureId: "formerly-untracked",
     });
-    expect(capture.status).toBe("captured");
-    if (capture.status !== "captured") {
-      throw new Error(capture.error);
-    }
+    expect(start.status).toBe("captured");
+    if (start.status !== "captured") throw new Error(start.error);
     writeFileSync(join(repo, "new-at-capture.txt"), "after\n");
+    const target = await captureWorktreeNow({ cwd: repo, paseoHome });
+    expect(target.status).toBe("captured");
+    if (target.status !== "captured") throw new Error(target.error);
 
     const diff = await getCheckoutDiff(repo, {
-      mode: "uncommitted",
-      capture,
+      mode: "base",
+      baseRef: start.treeOid,
+      targetRef: target.treeOid,
+      includeUntracked: false,
       includeStructured: true,
     });
 
