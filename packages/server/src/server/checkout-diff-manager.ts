@@ -202,6 +202,7 @@ export class CheckoutDiffManager {
         cwd,
         compare.mode,
         compare.startTreeOid,
+        compare.targetTreeOid ?? "now",
         compare.ignoreWhitespace === true,
       ]);
     }
