@@ -15,6 +15,7 @@ import type {
 } from "../agent/agent-sdk-types.js";
 import { TurnDiffService, type TurnDiffTerminalOutcome } from "./turn-diff-service.js";
 import { TurnDiffStore } from "./turn-diff-store.js";
+import { captureWorktree } from "./capture.js";
 
 function git(cwd: string, args: string[]): string {
   return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
@@ -71,6 +72,10 @@ class EditingSession implements AgentSession {
 
   waitForTurnStart(turnNumber: number): Promise<string> {
     return this.turnStart(turnNumber).promise;
+  }
+
+  get startCount(): number {
+    return this.turnNumber;
   }
 
   finishTurn(outcome: TurnDiffTerminalOutcome = "completed"): void {
@@ -182,7 +187,13 @@ describe("turn diff AgentManager integration", () => {
     rmSync(root, { recursive: true, force: true });
   });
 
-  async function createHarness(session: AgentSession, captureTimeoutMs?: number) {
+  async function createHarness(
+    session: AgentSession,
+    options?: {
+      captureTimeoutMs?: number;
+      captureWorktree?: typeof captureWorktree;
+    },
+  ) {
     const store = new TurnDiffStore({ paseoHome, serverId: "srv_test" });
     await store.initialize();
     const service = new TurnDiffService({
@@ -190,7 +201,10 @@ describe("turn diff AgentManager integration", () => {
       serverId: "srv_test",
       store,
       checkoutDiffManager: { scheduleRefreshForCwd: () => {} },
-      ...(captureTimeoutMs === undefined ? {} : { captureTimeoutMs }),
+      ...(options?.captureTimeoutMs === undefined
+        ? {}
+        : { captureTimeoutMs: options.captureTimeoutMs }),
+      ...(options?.captureWorktree ? { captureWorktree: options.captureWorktree } : {}),
       logger: createTestLogger(),
     });
     const manager = new AgentManager({
@@ -309,6 +323,60 @@ describe("turn diff AgentManager integration", () => {
     },
   );
 
+  test("orders steer and replace requests that arrive during the start capture", async () => {
+    const captureFinished = deferred<void>();
+    const releaseFirstCapture = deferred<void>();
+    let holdFirstStart = true;
+    const captureAdapter: typeof captureWorktree = async (input) => {
+      const result = await captureWorktree(input);
+      if (input.purpose === "start" && holdFirstStart) {
+        holdFirstStart = false;
+        captureFinished.resolve();
+        await releaseFirstCapture.promise;
+      }
+      return result;
+    };
+    const session = new EditingSession(() => undefined);
+    const { manager, service, agent } = await createHarness(session, {
+      captureWorktree: captureAdapter,
+    });
+    const initial = manager.streamAgent(agent.id, "initial");
+    const consumeInitial = (async () => {
+      try {
+        for await (const _event of initial) {
+        }
+        return null;
+      } catch (error) {
+        return error;
+      }
+    })();
+    await captureFinished.promise;
+
+    await expect(manager.steerAgentRun(agent.id, "steer")).resolves.toEqual({
+      status: "unavailable",
+    });
+    const replacement = await manager.replaceAgentRun(agent.id, "replacement");
+    expect(session.startCount).toBe(0);
+
+    releaseFirstCapture.resolve();
+    await expect(consumeInitial).resolves.toBeInstanceOf(Error);
+    const consumeReplacement = (async () => {
+      for await (const _event of replacement) {
+      }
+    })();
+    await session.waitForTurnStart(1);
+    await manager.waitForAgentRunStart(agent.id);
+    session.finishTurn();
+    await consumeReplacement;
+    await manager.flush();
+
+    expect(session.startCount).toBe(1);
+    expect((await service.listTurns(agent.id)).map((record) => record.outcome).sort()).toEqual([
+      "abandoned",
+      "completed",
+    ]);
+  });
+
   test("keeps a still-pending canceled turn abandoned", async () => {
     const session = new EditingSession(() => undefined);
     const { service, agent } = await createHarness(session);
@@ -326,7 +394,7 @@ describe("turn diff AgentManager integration", () => {
     const session = new EditingSession(() => {
       writeFileSync(join(repo, "prompt-ran.txt"), "yes\n");
     });
-    const { manager, service, agent } = await createHarness(session, 0);
+    const { manager, service, agent } = await createHarness(session, { captureTimeoutMs: 0 });
 
     await runAndFinish({ manager, agentId: agent.id, session, prompt: "keep going" });
 

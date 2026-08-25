@@ -15,6 +15,7 @@ export interface PendingForegroundRun {
   kind: "foreground";
   stagedEvents: AgentStreamEvent[];
   turnId: string | null;
+  providerStartRequested: boolean;
   started: boolean;
   settled: boolean;
   settledPromise: Promise<void>;
@@ -269,6 +270,7 @@ function createPendingForegroundRun(): PendingForegroundRun {
     ...createTrackedRunState(),
     kind: "foreground",
     turnId: null,
+    providerStartRequested: false,
     started: false,
     stagedEvents: [],
   };

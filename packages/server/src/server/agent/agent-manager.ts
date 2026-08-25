@@ -2172,8 +2172,9 @@ export class AgentManager {
     options?: AgentRunOptions;
   }): Promise<string> {
     const { agent, agentId, pendingRun, prompt, options } = params;
-    // Without a turn-diff service this must not await at all: the steer and
-    // replacement ordering depends on startTurn() being reached synchronously.
+    // The start capture deliberately runs before provider acceptance and may await. During that
+    // window the pending run owns the foreground slot: steering is unavailable, while cancel or
+    // replace may settle it without interrupting a provider turn that has not been requested.
     const turnDiff = this.turnDiffService;
     const preparedTurnDiff = turnDiff ? await turnDiff.prepareTurn(agentId, agent.cwd) : null;
     if (turnDiff && pendingRun.settled) {
@@ -2181,6 +2182,7 @@ export class AgentManager {
       throw new Error(`Agent ${agentId} run was canceled before its turn started`);
     }
     try {
+      pendingRun.providerStartRequested = true;
       const result = await agent.session.startTurn(prompt, options);
       if (pendingRun.settled) {
         throw new Error(`Agent ${agentId} run was canceled before its turn started`);
@@ -2755,6 +2757,15 @@ export class AgentManager {
       (agent.lifecycle === "running" ? this.runs.trackAutonomousRun(agentId, null) : null);
     if (!run) {
       return { status: "not_running" };
+    }
+    if (run.kind === "foreground" && !run.providerStartRequested) {
+      this.runs.settleForegroundRun(agentId, run.token);
+      if (!agent.pendingReplacement) {
+        agent.lifecycle = "idle";
+        this.touchUpdatedAt(agent);
+        this.emitState(agent);
+      }
+      return { status: "settled" };
     }
 
     const interruptAcknowledged = await this.interruptSession(agent.session, agentId);

@@ -33,6 +33,7 @@ export interface TurnDiffServiceOptions {
   idFactory?: () => string;
   now?: () => Date;
   captureTimeoutMs?: number;
+  captureWorktree?: typeof captureWorktree;
 }
 
 export interface TurnDiffTransition {
@@ -51,6 +52,7 @@ export class TurnDiffService {
   private readonly idFactory: () => string;
   private readonly now: () => Date;
   private readonly captureTimeoutMs: number | undefined;
+  private readonly capture: typeof captureWorktree;
   private readonly activeByAgent = new Map<string, ActiveTurnDiff>();
   private readonly transitionListeners = new Set<(transition: TurnDiffTransition) => void>();
 
@@ -63,12 +65,13 @@ export class TurnDiffService {
     this.idFactory = options.idFactory ?? randomUUID;
     this.now = options.now ?? (() => new Date());
     this.captureTimeoutMs = options.captureTimeoutMs;
+    this.capture = options.captureWorktree ?? captureWorktree;
   }
 
   async prepareTurn(agentId: string, cwd: string): Promise<PreparedTurnDiff | null> {
     const turnRecordId = this.idFactory();
     const startedAt = this.now().toISOString();
-    const capture = await captureWorktree({
+    const capture = await this.capture({
       cwd,
       paseoHome: this.paseoHome,
       serverId: this.serverId,
@@ -215,7 +218,7 @@ export class TurnDiffService {
   ): Promise<void> {
     let endCapture: WorktreeCapture | null = null;
     try {
-      const capture = await captureWorktree({
+      const capture = await this.capture({
         cwd: active.cwd,
         paseoHome: this.paseoHome,
         serverId: this.serverId,
