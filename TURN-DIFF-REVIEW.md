@@ -1502,3 +1502,45 @@ corrected before commit. `npm run build:server`, final `npm run typecheck`, fina
 final `npm run format` passed. The changed Playwright spec compiles through typecheck. No
 `PASEO_GIT_*` variables were set, the daemon and `.dev/paseo-home` were untouched, and nothing was
 pushed.
+
+## Round 6 — closing review (Grok), after fix commits `db35570f3..40c1ce9aa`
+
+All 11 test files pass individually; typecheck and lint pass. Every round-5 item verified with
+`path:line`: `treeOid` sent only on checkpoint compares (`daemon-client.ts:3771`, `:3779`); daemon
+verifies with `cat-file -e <oid>^{tree}` under the read-only env in the common dir and uses the
+supplied tree, falling back to the current baseline only when omitted (`checkout-session.ts:785`,
+`:798`); a missing object is the existing `UNKNOWN` checkout error; optional `baseTreeOid` echoed on
+responses and updates for checkpoint and turn (`:607`, `:618`, `:629`, `:694`); the app drops a
+mismatched echo (`push-router.ts:511`) and never drops the legitimate first post-replacement update;
+race, drop, transmission, and wire tests present (`checkout-session.checkpoint.test.ts:198`,
+`push-router.test.ts:406`, `daemon-client.test.ts:3708`, `messages.wire-compat.test.ts:355`); status
+reset only when `error === null` with fetch- and push-path preservation tests
+(`checkout-status-cache.ts:33`, tests `:132`, `:304`); action failure owned by a per-transition
+`actionOwner` with no `useEffect` in `diff-pane.tsx` (`:332`, `:356`, `:409`); plan inventories
+updated (`TURN-DIFF-PLAN.md:124`, `:137`). Protocol: yes in both directions, including queued RPCs.
+
+Minor: `changes-pane.spec.ts:1718` clicks `changes-diff-mode-base` on the way back without
+asserting the trigger started as Committed; correct for today's clean fixture, fragile if the
+fixture later opens dirty.
+
+VERDICT: APPROVE (client/protocol half). No required changes.
+
+## Closing consolidation (Claude, coordinator)
+
+Server half: APPROVE (round 4). Client/protocol half: APPROVE (round 6). Loop closed.
+
+Six rounds: round 1 fixed the design (tree-to-tree diffs, the subscription as the one transport,
+one compare axis); round 2 replaced frozen results and the journal with start/end refs and a warm
+copy-seeded capture index; rounds 3–5 were implementation defects and test gaps only, each round
+narrower than the last. Every finding was either fixed or refuted with `path:line` evidence.
+
+Left as recorded, not required:
+
+- `changes-pane.spec.ts:1718` — assert the starting mode before the away-and-back check.
+- Two pre-existing internal-state casts in `daemon-client.test.ts:4449`, `:5046` (not from this
+  branch).
+- Commit hygiene in the pre-review commits `e50f3d95b`→`aa27266ba` and `d898b58fb`→`aa27266ba`
+  (history not rewritten).
+- Playwright was never run locally by design; CI owns the browser suite.
+- A replaced baseline's tree stays diffable until the user's Git prunes it; the client resubscribes
+  on the next status carrying the new baseline.
