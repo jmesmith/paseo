@@ -6,6 +6,7 @@ import {
   AgentCreatedStatusPayloadSchema,
   AgentRefreshedStatusPayloadSchema,
   AgentResumedStatusPayloadSchema,
+  CheckoutDiffCompareSchema,
   CheckoutRenameBranchResponseSchema,
   parseServerInfoStatusPayload,
   RenameTerminalResponseSchema,
@@ -405,13 +406,7 @@ type CheckoutPullPayload = CheckoutPullResponse["payload"];
 type CheckoutPushPayload = CheckoutPushResponse["payload"];
 type CheckoutRefreshPayload = CheckoutRefreshResponse["payload"];
 type CheckoutCheckpointCreatePayload = CheckoutCheckpointCreateResponse["payload"];
-interface CheckoutDiffCompare {
-  mode: "uncommitted" | "base" | "checkpoint" | "turn";
-  baseRef?: string;
-  ignoreWhitespace?: boolean;
-  agentId?: string;
-  turnId?: string;
-}
+type CheckoutDiffCompare = z.infer<typeof CheckoutDiffCompareSchema>;
 type CheckoutPrCreatePayload = CheckoutPrCreateResponse["payload"];
 type CheckoutPrMergePayload = CheckoutPrMergeResponse["payload"];
 type CheckoutForgeSetAutoMergePayload = CheckoutForgeSetAutoMergeResponse["payload"];
@@ -2445,6 +2440,15 @@ export class DaemonClient {
       return;
     }
     for (const [subscriptionId, subscription] of this.checkoutDiffSubscriptions) {
+      const unsupportedError = this.getCheckoutDiffCompareUnsupportedError(subscription.compare);
+      if (unsupportedError) {
+        this.checkoutDiffSubscriptions.delete(subscriptionId);
+        this.logger.warn(
+          { subscriptionId, mode: subscription.compare.mode },
+          unsupportedError.message,
+        );
+        continue;
+      }
       const message = SessionInboundMessageSchema.parse({
         type: "subscribe_checkout_diff_request",
         subscriptionId,
@@ -3710,15 +3714,23 @@ export class DaemonClient {
 
   private normalizeCheckoutDiffCompare(compare: CheckoutDiffCompare): CheckoutDiffCompare {
     const ignoreWhitespace = compare.ignoreWhitespace === true ? true : undefined;
-    if (compare.mode === "uncommitted" || compare.mode === "checkpoint") {
-      return ignoreWhitespace ? { mode: compare.mode, ignoreWhitespace } : { mode: compare.mode };
+    if (compare.mode === "uncommitted") {
+      const trimmedBaseRef = compare.baseRef?.trim();
+      return {
+        mode: "uncommitted",
+        ...(trimmedBaseRef ? { baseRef: trimmedBaseRef } : {}),
+        ...(ignoreWhitespace ? { ignoreWhitespace } : {}),
+      };
+    }
+    if (compare.mode === "checkpoint") {
+      return ignoreWhitespace ? { mode: "checkpoint", ignoreWhitespace } : { mode: "checkpoint" };
     }
     if (compare.mode === "turn") {
-      const agentId = compare.agentId?.trim();
+      const agentId = compare.agentId.trim();
       const turnId = compare.turnId?.trim();
       return {
         mode: "turn",
-        ...(agentId ? { agentId } : {}),
+        agentId,
         ...(turnId ? { turnId } : {}),
         ...(ignoreWhitespace ? { ignoreWhitespace } : {}),
       };
@@ -3729,6 +3741,19 @@ export class DaemonClient {
       ...(trimmedBaseRef ? { baseRef: trimmedBaseRef } : {}),
       ...(ignoreWhitespace ? { ignoreWhitespace } : {}),
     };
+  }
+
+  private getCheckoutDiffCompareUnsupportedError(compare: CheckoutDiffCompare): Error | null {
+    if (compare.mode === "turn" && this.lastServerInfoMessage?.features?.turnDiffs !== true) {
+      return new Error("Update the host to compare agent turns.");
+    }
+    if (
+      compare.mode === "checkpoint" &&
+      this.lastServerInfoMessage?.features?.checkoutCheckpoints !== true
+    ) {
+      return new Error("Update the host to use Baselines.");
+    }
+    return null;
   }
 
   async getCheckoutDiff(
@@ -3766,6 +3791,10 @@ export class DaemonClient {
   ): Promise<SubscribeCheckoutDiffPayload> {
     const subscriptionId = options?.subscriptionId ?? crypto.randomUUID();
     const normalizedCompare = this.normalizeCheckoutDiffCompare(compare);
+    const unsupportedError = this.getCheckoutDiffCompareUnsupportedError(normalizedCompare);
+    if (unsupportedError) {
+      throw unsupportedError;
+    }
     const previousSubscription = this.checkoutDiffSubscriptions.get(subscriptionId) ?? null;
     this.checkoutDiffSubscriptions.set(subscriptionId, {
       cwd,

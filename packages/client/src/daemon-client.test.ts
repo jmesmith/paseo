@@ -177,6 +177,49 @@ function respondToScheduleRequest(
 
 const clients: DaemonClient[] = [];
 
+async function expectCaptureSubscriptionDroppedOnDowngrade(
+  compare: Parameters<DaemonClient["subscribeCheckoutDiff"]>[1],
+  feature: "turnDiffs" | "checkoutCheckpoints",
+): Promise<void> {
+  const mock = createMockTransport();
+  const client = new DaemonClient({
+    url: "ws://test",
+    clientId: "clsk_unit_test",
+    reconnect: { enabled: false },
+    transportFactory: () => mock.transport,
+  });
+  clients.push(client);
+
+  const connectPromise = client.connect();
+  mock.triggerOpen({ features: { [feature]: true } });
+  await connectPromise;
+
+  const subscription = client.subscribeCheckoutDiff("/tmp/project", compare, {
+    subscriptionId: `checkout-${feature}`,
+  });
+  const request = parseSentFrame(mock.sent[0]);
+  mock.triggerMessage(
+    wrapSessionMessage({
+      type: "subscribe_checkout_diff_response",
+      payload: {
+        subscriptionId: `checkout-${feature}`,
+        cwd: "/tmp/project",
+        files: [],
+        error: null,
+        requestId: request.requestId,
+      },
+    }),
+  );
+  await subscription;
+
+  mock.triggerClose();
+  const reconnectPromise = client.connect();
+  mock.triggerOpen({ features: {} });
+  await reconnectPromise;
+
+  expect(mock.sent).toEqual([]);
+}
+
 afterEach(async () => {
   await Promise.all(clients.map((client) => client.close()));
   clients.length = 0;
@@ -3541,6 +3584,46 @@ test("subscribes to checkout diff updates via RPC handshake", async () => {
   });
 });
 
+test("rejects unsupported turn diff subscriptions before sending", async () => {
+  const mock = createMockTransport();
+  const client = new DaemonClient({
+    url: "ws://test",
+    clientId: "clsk_unit_test",
+    reconnect: { enabled: false },
+    transportFactory: () => mock.transport,
+  });
+  clients.push(client);
+
+  const connectPromise = client.connect();
+  mock.triggerOpen();
+  await connectPromise;
+
+  await expect(
+    client.subscribeCheckoutDiff("/tmp/project", { mode: "turn", agentId: "agent-1" }),
+  ).rejects.toThrow("Update the host to compare agent turns");
+  expect(mock.sent).toEqual([]);
+});
+
+test("rejects unsupported checkpoint subscriptions before sending", async () => {
+  const mock = createMockTransport();
+  const client = new DaemonClient({
+    url: "ws://test",
+    clientId: "clsk_unit_test",
+    reconnect: { enabled: false },
+    transportFactory: () => mock.transport,
+  });
+  clients.push(client);
+
+  const connectPromise = client.connect();
+  mock.triggerOpen();
+  await connectPromise;
+
+  await expect(
+    client.subscribeCheckoutDiff("/tmp/project", { mode: "checkpoint" }),
+  ).rejects.toThrow("Update the host to use Baselines");
+  expect(mock.sent).toEqual([]);
+});
+
 test("getCheckoutDiff uses one-shot subscription protocol", async () => {
   const logger = createMockLogger();
   const mock = createMockTransport();
@@ -4267,6 +4350,17 @@ test("resubscribes checkout diff streams after reconnect", async () => {
   expect(request.compare).toEqual({ mode: "base", baseRef: "main" });
   expect(typeof request.requestId).toBe("string");
   expect(z.string().parse(request.requestId).length).toBeGreaterThan(0);
+});
+
+test("drops a turn diff subscription after reconnecting without turn diffs", async () => {
+  await expectCaptureSubscriptionDroppedOnDowngrade(
+    { mode: "turn", agentId: "agent-1" },
+    "turnDiffs",
+  );
+});
+
+test("drops a checkpoint subscription after reconnecting without checkpoints", async () => {
+  await expectCaptureSubscriptionDroppedOnDowngrade({ mode: "checkpoint" }, "checkoutCheckpoints");
 });
 
 test("fetches agents via RPC with filters, sort, and pagination", async () => {

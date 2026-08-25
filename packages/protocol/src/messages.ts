@@ -2043,14 +2043,29 @@ const CheckoutErrorSchema = z.object({
   message: z.string(),
 });
 
-const CheckoutDiffCompareSchema = z.object({
-  mode: z.enum(["uncommitted", "base", "checkpoint", "turn"]),
-  baseRef: z.string().optional(),
-  ignoreWhitespace: z.boolean().optional(),
-  // Used only with mode "turn"; omitted turnId = the agent's latest turn.
-  agentId: z.string().optional(),
-  turnId: z.string().optional(),
-});
+export const CheckoutDiffCompareSchema = z.discriminatedUnion("mode", [
+  z.object({
+    mode: z.literal("uncommitted"),
+    baseRef: z.string().optional(),
+    ignoreWhitespace: z.boolean().optional(),
+  }),
+  z.object({
+    mode: z.literal("base"),
+    baseRef: z.string().optional(),
+    ignoreWhitespace: z.boolean().optional(),
+  }),
+  z.object({
+    mode: z.literal("checkpoint"),
+    ignoreWhitespace: z.boolean().optional(),
+  }),
+  z.object({
+    mode: z.literal("turn"),
+    agentId: z.string(),
+    // Omitted turnId selects the agent's latest turn.
+    turnId: z.string().optional(),
+    ignoreWhitespace: z.boolean().optional(),
+  }),
+]);
 
 export const CheckoutStatusRequestSchema = z.object({
   type: z.literal("checkout_status_request"),
@@ -6692,6 +6707,7 @@ export type CheckoutStatusRequest = z.infer<typeof CheckoutStatusRequestSchema>;
 export type CheckoutStatusResponse = z.infer<typeof CheckoutStatusResponseSchema>;
 export type CheckoutStatusUpdate = z.infer<typeof CheckoutStatusUpdateSchema>;
 export type SubscribeCheckoutDiffRequest = z.infer<typeof SubscribeCheckoutDiffRequestSchema>;
+export type CheckoutDiffCompare = z.infer<typeof CheckoutDiffCompareSchema>;
 export type UnsubscribeCheckoutDiffRequest = z.infer<typeof UnsubscribeCheckoutDiffRequestSchema>;
 export type SubscribeCheckoutDiffResponse = z.infer<typeof SubscribeCheckoutDiffResponseSchema>;
 export type CheckoutDiffUpdate = z.infer<typeof CheckoutDiffUpdateSchema>;

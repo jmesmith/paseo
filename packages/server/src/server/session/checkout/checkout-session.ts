@@ -150,6 +150,8 @@ interface TurnDiffSubscriptionSnapshot extends CheckoutDiffSnapshotPayload {
   turnState?: string;
 }
 
+type TurnDiffCompare = Extract<SubscribeCheckoutDiffRequest["compare"], { mode: "turn" }>;
+
 /**
  * A client's checkout view, both sides: the read & live-stream side (status
  * queries, branch validation/suggestions, manual refresh, live git-diff and
@@ -531,7 +533,7 @@ export class CheckoutSession {
     this.diffSubscriptions.delete(msg.subscriptionId);
 
     if (msg.compare.mode === "turn") {
-      await this.handleSubscribeTurnDiffRequest(msg, cwd);
+      await this.handleSubscribeTurnDiffRequest(msg, cwd, msg.compare);
       return;
     }
 
@@ -590,8 +592,9 @@ export class CheckoutSession {
   private async handleSubscribeTurnDiffRequest(
     msg: SubscribeCheckoutDiffRequest,
     cwd: string,
+    compare: TurnDiffCompare,
   ): Promise<void> {
-    const agentId = msg.compare.agentId;
+    const agentId = compare.agentId;
     if (!agentId) {
       this.emitTurnDiffError(msg, cwd, "Turn diff mode requires an agentId");
       return;
@@ -607,7 +610,7 @@ export class CheckoutSession {
       liveAbort = null;
       let snapshot: TurnDiffSubscriptionSnapshot;
       try {
-        const resolved = await this.turnDiffs.resolveTurn(agentId, msg.compare.turnId);
+        const resolved = await this.turnDiffs.resolveTurn(agentId, compare.turnId);
         if (!resolved) {
           // An agent with no recorded turns is an empty state, not a failure.
           snapshot = { cwd, files: [], error: null, turnState: "none" };

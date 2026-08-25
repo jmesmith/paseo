@@ -283,6 +283,19 @@ describe("wire schema compatibility", () => {
   });
 
   test("new daemon parses old subscribe compare modes and new checkpoint/turn modes", () => {
+    const uncommitted = SubscribeCheckoutDiffRequestSchema.parse({
+      type: "subscribe_checkout_diff_request",
+      subscriptionId: "sub-0",
+      cwd: "/repo",
+      compare: { mode: "uncommitted", baseRef: "origin/main", ignoreWhitespace: true },
+      requestId: "req-0",
+    });
+    expect(uncommitted.compare).toEqual({
+      mode: "uncommitted",
+      baseRef: "origin/main",
+      ignoreWhitespace: true,
+    });
+
     const base = SubscribeCheckoutDiffRequestSchema.parse({
       type: "subscribe_checkout_diff_request",
       subscriptionId: "sub-1",
@@ -322,6 +335,16 @@ describe("wire schema compatibility", () => {
       requestId: "req-4",
     });
     expect(turnPinned.compare.turnId).toBe("turn-9");
+
+    expect(() =>
+      SubscribeCheckoutDiffRequestSchema.parse({
+        type: "subscribe_checkout_diff_request",
+        subscriptionId: "sub-invalid",
+        cwd: "/repo",
+        compare: { mode: "turn" },
+        requestId: "req-invalid",
+      }),
+    ).toThrow();
   });
 
   test("checkout diff subscriptions accept an optional open turn state", () => {
