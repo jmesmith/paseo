@@ -329,7 +329,7 @@ describe("turn diff AgentManager integration", () => {
     },
   );
 
-  test("orders steer and replace requests that arrive during the start capture", async () => {
+  test("steer-or-replace replaces a pending run during the start capture", async () => {
     const captureFinished = deferred<void>();
     const releaseFirstCapture = deferred<void>();
     let holdFirstStart = true;
@@ -358,16 +358,15 @@ describe("turn diff AgentManager integration", () => {
     })();
     await captureFinished.promise;
 
-    await expect(manager.steerAgentRun(agent.id, "steer")).resolves.toEqual({
-      status: "unavailable",
-    });
-    const replacement = await manager.replaceAgentRun(agent.id, "replacement");
+    const dispatch = await manager.steerOrReplaceActiveTurn(agent.id, "replacement");
+    expect(dispatch.status).toBe("replaced");
+    if (dispatch.status !== "replaced") throw new Error("Expected pending run replacement");
     expect(session.startCount).toBe(0);
 
     releaseFirstCapture.resolve();
     await expect(consumeInitial).resolves.toBeInstanceOf(Error);
     const consumeReplacement = (async () => {
-      for await (const _event of replacement) {
+      for await (const _event of dispatch.iterator) {
       }
     })();
     await session.waitForTurnStart(1);

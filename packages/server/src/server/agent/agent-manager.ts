@@ -2173,8 +2173,8 @@ export class AgentManager {
   }): Promise<string> {
     const { agent, agentId, pendingRun, prompt, options } = params;
     // The start capture deliberately runs before provider acceptance and may await. During that
-    // window the pending run owns the foreground slot: steering is unavailable, while cancel or
-    // replace may settle it without interrupting a provider turn that has not been requested.
+    // window the pending run owns the foreground slot. Direct steering is unavailable without a
+    // provider turn id; the combined steer-or-replace path treats the slot as busy and replaces it.
     const turnDiff = this.turnDiffService;
     const preparedTurnDiff = turnDiff ? await turnDiff.prepareTurn(agentId, agent.cwd) : null;
     if (turnDiff && pendingRun.settled) {
@@ -2479,6 +2479,12 @@ export class AgentManager {
     const agent = this.requireSessionAgent(agentId);
     const expectedTurnId = agent.activeForegroundTurnId ?? agent.activeTurnId;
     if (!expectedTurnId) {
+      if (this.runs.hasRun(agentId)) {
+        return {
+          status: "replaced",
+          iterator: await this.replaceAgentRun(agentId, prompt, stripSteerOptions(options)),
+        };
+      }
       return { status: "inactive" };
     }
 
