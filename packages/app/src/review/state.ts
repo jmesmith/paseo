@@ -1,6 +1,13 @@
 import { z } from "zod";
+import {
+  deriveGitCompareSelection,
+  isGitCompareSelection,
+  type ChangesCompareSelection,
+  type GitCompareMode,
+  type GitCompareSelection,
+} from "@/git/compare-mode";
 
-export type ReviewDraftMode = "uncommitted" | "base";
+export type ReviewDraftMode = GitCompareMode;
 export type ReviewDraftSide = "old" | "new";
 
 export interface ReviewDraftComment {
@@ -13,15 +20,22 @@ export interface ReviewDraftComment {
   updatedAt: string;
 }
 
-// A manual mode selection is valid only while the checkout's dirty state matches the
-// value at the time of selection. serverId/cwd identify the checkout so the override can
-// be expired when its dirty state changes (see expireStaleDiffModeOverridesInState).
-export interface DiffModeOverride {
+// Git selections expire when checkout dirtiness changes. Capture selections stay pinned
+// until the user changes them or the connected daemon no longer supports that capture mode.
+interface DiffModeOverrideBase {
   serverId: string;
   cwd: string;
-  mode: ReviewDraftMode;
-  isDirtyAtSelection: boolean;
 }
+
+export type DiffModeOverride =
+  | (DiffModeOverrideBase & {
+      selection: GitCompareSelection;
+      isDirtyAtSelection: boolean;
+    })
+  | (DiffModeOverrideBase & {
+      selection: Exclude<ChangesCompareSelection, GitCompareSelection>;
+      isDirtyAtSelection?: never;
+    });
 
 export interface ReviewDraftStoreState {
   drafts: Record<string, ReviewDraftComment[]>;
@@ -78,6 +92,7 @@ export function expireStaleDiffModeOverridesInState(
       ([, override]) =>
         override.serverId === input.serverId &&
         override.cwd === input.cwd &&
+        isGitCompareSelection(override.selection) &&
         override.isDirtyAtSelection !== input.isDirty,
     )
     .map(([scopeKey]) => scopeKey);
@@ -91,19 +106,24 @@ export function expireStaleDiffModeOverridesInState(
   return { ...state, diffModeOverrides: next };
 }
 
-// Pure read — returns the effective mode without mutating state. The staleness check is
+// Pure read — returns the effective selection without mutating state. The staleness check is
 // kept even though stale overrides are expired at the data boundary: a render can observe
 // a fresh dirty state before the expiry lands, and resolution must be correct under any
 // interleaving.
-export function resolveDiffMode(input: {
+export function resolveCompareSelection(input: {
   override: DiffModeOverride | undefined;
   hasUncommittedChanges: boolean;
-}): ReviewDraftMode {
+}): ChangesCompareSelection {
   const { override, hasUncommittedChanges } = input;
-  if (override && override.isDirtyAtSelection === hasUncommittedChanges) {
-    return override.mode;
+  if (override) {
+    if (!isGitCompareSelection(override.selection)) {
+      return override.selection;
+    }
+    if (override.isDirtyAtSelection === hasUncommittedChanges) {
+      return override.selection;
+    }
   }
-  return hasUncommittedChanges ? "uncommitted" : "base";
+  return deriveGitCompareSelection(hasUncommittedChanges);
 }
 
 export function addCommentToState(

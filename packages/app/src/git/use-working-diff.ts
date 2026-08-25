@@ -7,19 +7,19 @@ import {
   buildReviewDraftKey,
   buildReviewDraftScopeKey,
   useInlineReviewController,
-  useResolvedDiffMode,
+  useResolvedCompareSelection,
   useReviewAttachmentSnapshot,
   useSetDiffModeOverride,
 } from "@/review";
 import {
+  deriveGitCompareSelection,
   isGitCompareMode,
-  resolveChangesCompareMode,
+  resolveChangesCompareSelection,
   type ChangesCompareMode,
 } from "@/git/compare-mode";
-import { useCaptureCompareSelection, useCompareModeStore } from "@/git/compare-mode-store";
 import { useCheckoutDiffQuery } from "@/git/use-diff-query";
 import { useCheckoutStatusQuery, type CheckoutStatusPayload } from "@/git/use-status-query";
-import { useHostFeature } from "@/runtime/host-features";
+import { useSessionStore } from "@/stores/session-store";
 
 interface UseWorkingDiffOptions {
   serverId: string;
@@ -97,8 +97,13 @@ export function useWorkingDiff({
   } = useCheckoutStatusQuery({ serverId, cwd });
   const { isGit, notGit, statusErrorMessage, baseRef, hasUncommittedChanges, currentBranchName } =
     readCheckoutGitFacts(status ?? undefined, isStatusError, statusError);
-  const checkpointsEnabled = useHostFeature(serverId, "checkoutCheckpoints");
-  const turnDiffsEnabled = useHostFeature(serverId, "turnDiffs");
+  const serverInfo = useSessionStore((state) => state.sessions[serverId]?.serverInfo ?? null);
+  const checkpointsAvailable = serverInfo
+    ? serverInfo.features?.checkoutCheckpoints === true
+    : null;
+  const turnDiffsAvailable = serverInfo ? serverInfo.features?.turnDiffs === true : null;
+  const checkpointsEnabled = checkpointsAvailable === true;
+  const turnDiffsEnabled = turnDiffsAvailable === true;
 
   const reviewDraftScopeKey = useMemo(
     () =>
@@ -112,33 +117,60 @@ export function useWorkingDiff({
     [baseRef, cwd, ignoreWhitespace, serverId, workspaceId],
   );
   const modeScopeKey = `${reviewDraftScopeKey}:surface=${encodeURIComponent(modeScope)}`;
-  const gitDiffMode = useResolvedDiffMode({
+  const selectedCompare = useResolvedCompareSelection({
     scopeKey: modeScopeKey,
     hasUncommittedChanges,
   });
-  const captureSelection = useCaptureCompareSelection(modeScopeKey);
-  const setCaptureSelection = useCompareModeStore((state) => state.setCaptureSelection);
-  const compareMode = resolveChangesCompareMode({
+  const derivedGitSelection = useMemo(
+    () => deriveGitCompareSelection(hasUncommittedChanges),
+    [hasUncommittedChanges],
+  );
+  const compareSelection = resolveChangesCompareSelection({
     checkpointsEnabled,
     turnDiffsEnabled,
-    captureSelection,
-    gitDiffMode,
+    selection: selectedCompare,
+    derivedGitSelection,
   });
+  const compareMode = compareSelection.kind;
   const setDiffModeOverride = useSetDiffModeOverride();
+  const captureSelectionUnsupported =
+    (selectedCompare.kind === "checkpoint" && checkpointsAvailable === false) ||
+    (selectedCompare.kind === "turn" && turnDiffsAvailable === false);
+  useEffect(() => {
+    if (!captureSelectionUnsupported) {
+      return;
+    }
+    setDiffModeOverride({
+      scopeKey: modeScopeKey,
+      override: {
+        serverId,
+        cwd,
+        selection: derivedGitSelection,
+        isDirtyAtSelection: hasUncommittedChanges,
+      },
+    });
+  }, [
+    captureSelectionUnsupported,
+    cwd,
+    derivedGitSelection,
+    hasUncommittedChanges,
+    modeScopeKey,
+    serverId,
+    setDiffModeOverride,
+  ]);
   const selectGitDiffMode = useCallback(
     (nextMode: "uncommitted" | "base") => {
-      setCaptureSelection(modeScopeKey, null);
       setDiffModeOverride({
         scopeKey: modeScopeKey,
         override: {
           serverId,
           cwd,
-          mode: nextMode,
+          selection: { kind: nextMode },
           isDirtyAtSelection: hasUncommittedChanges,
         },
       });
     },
-    [cwd, hasUncommittedChanges, modeScopeKey, serverId, setCaptureSelection, setDiffModeOverride],
+    [cwd, hasUncommittedChanges, modeScopeKey, serverId, setDiffModeOverride],
   );
   const selectUncommitted = useCallback(
     () => selectGitDiffMode("uncommitted"),
@@ -146,18 +178,27 @@ export function useWorkingDiff({
   );
   const selectBase = useCallback(() => selectGitDiffMode("base"), [selectGitDiffMode]);
   const selectCheckpoint = useCallback(() => {
-    setCaptureSelection(modeScopeKey, { kind: "checkpoint" });
-  }, [modeScopeKey, setCaptureSelection]);
+    setDiffModeOverride({
+      scopeKey: modeScopeKey,
+      override: { serverId, cwd, selection: { kind: "checkpoint" } },
+    });
+  }, [cwd, modeScopeKey, serverId, setDiffModeOverride]);
   const selectTurn = useCallback(() => {
     if (!focusedAgentId) {
       return;
     }
-    setCaptureSelection(modeScopeKey, { kind: "turn", agentId: focusedAgentId });
-  }, [focusedAgentId, modeScopeKey, setCaptureSelection]);
+    setDiffModeOverride({
+      scopeKey: modeScopeKey,
+      override: {
+        serverId,
+        cwd,
+        selection: { kind: "turn", agentId: focusedAgentId },
+      },
+    });
+  }, [cwd, focusedAgentId, modeScopeKey, serverId, setDiffModeOverride]);
 
   const gitCompare = isGitCompareMode(compareMode);
-  const turnSelection =
-    compareMode === "turn" && captureSelection?.kind === "turn" ? captureSelection : null;
+  const turnSelection = compareSelection.kind === "turn" ? compareSelection : null;
   const {
     files,
     payloadError: diffPayloadError,

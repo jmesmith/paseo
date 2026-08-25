@@ -3,6 +3,7 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 import type { ComposerAttachment } from "@/attachments/types";
+import type { ChangesCompareSelection } from "@/git/compare-mode";
 import type { ParsedDiffFile } from "@/git/use-diff-query";
 import {
   addCommentToState,
@@ -11,7 +12,7 @@ import {
   type DiffModeOverride,
   expireStaleDiffModeOverridesInState,
   normalizePersistedState,
-  resolveDiffMode,
+  resolveCompareSelection,
   type ReviewDraftComment,
   type ReviewDraftMode,
   type ReviewDraftSide,
@@ -331,12 +332,12 @@ export function useReviewCommentCount(key: string): number {
   return useReviewDraftStore((state) => state.drafts[key]?.length ?? 0);
 }
 
-export function useResolvedDiffMode(input: {
+export function useResolvedCompareSelection(input: {
   scopeKey: string;
   hasUncommittedChanges: boolean;
-}): ReviewDraftMode {
+}): ChangesCompareSelection {
   return useReviewDraftStore((state) =>
-    resolveDiffMode({
+    resolveCompareSelection({
       override: state.diffModeOverrides[input.scopeKey],
       hasUncommittedChanges: input.hasUncommittedChanges,
     }),

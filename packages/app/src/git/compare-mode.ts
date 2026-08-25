@@ -2,29 +2,43 @@ export type GitCompareMode = "uncommitted" | "base";
 export type CaptureCompareMode = "checkpoint" | "turn";
 export type ChangesCompareMode = GitCompareMode | CaptureCompareMode;
 
+export interface GitCompareSelection {
+  kind: GitCompareMode;
+}
 export type CaptureCompareSelection =
   | { kind: "checkpoint" }
   | { kind: "turn"; agentId: string; turnId?: string };
+export type ChangesCompareSelection = GitCompareSelection | CaptureCompareSelection;
 
 export function isGitCompareMode(mode: ChangesCompareMode): mode is GitCompareMode {
   return mode === "uncommitted" || mode === "base";
 }
 
-interface ResolveChangesCompareModeInput {
-  checkpointsEnabled: boolean;
-  turnDiffsEnabled: boolean;
-  captureSelection: CaptureCompareSelection | null;
-  gitDiffMode: GitCompareMode;
+export function isGitCompareSelection(
+  selection: ChangesCompareSelection,
+): selection is GitCompareSelection {
+  return isGitCompareMode(selection.kind);
 }
 
-export function resolveChangesCompareMode(
-  input: ResolveChangesCompareModeInput,
-): ChangesCompareMode {
-  if (input.checkpointsEnabled && input.captureSelection?.kind === "checkpoint") {
-    return "checkpoint";
+export function deriveGitCompareSelection(hasUncommittedChanges: boolean): GitCompareSelection {
+  return { kind: hasUncommittedChanges ? "uncommitted" : "base" };
+}
+
+interface ResolveChangesCompareSelectionInput {
+  checkpointsEnabled: boolean;
+  turnDiffsEnabled: boolean;
+  selection: ChangesCompareSelection;
+  derivedGitSelection: GitCompareSelection;
+}
+
+export function resolveChangesCompareSelection(
+  input: ResolveChangesCompareSelectionInput,
+): ChangesCompareSelection {
+  if (input.selection.kind === "checkpoint" && !input.checkpointsEnabled) {
+    return input.derivedGitSelection;
   }
-  if (input.turnDiffsEnabled && input.captureSelection?.kind === "turn") {
-    return "turn";
+  if (input.selection.kind === "turn" && !input.turnDiffsEnabled) {
+    return input.derivedGitSelection;
   }
-  return input.gitDiffMode;
+  return input.selection;
 }

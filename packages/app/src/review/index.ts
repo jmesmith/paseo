@@ -7,7 +7,7 @@ export {
   resetReviewDraftStore,
   useClearReviewDraft,
   useReviewAttachmentSnapshot,
-  useResolvedDiffMode,
+  useResolvedCompareSelection,
   useSetDiffModeOverride,
   addReviewDraftComment,
   type BuildReviewDraftKeyInput,

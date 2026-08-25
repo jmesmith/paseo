@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { isGitCompareMode, resolveChangesCompareMode } from "@/git/compare-mode";
+import {
+  deriveGitCompareSelection,
+  isGitCompareMode,
+  isGitCompareSelection,
+  resolveChangesCompareSelection,
+} from "@/git/compare-mode";
 
 describe("isGitCompareMode", () => {
   it("treats uncommitted and base as git compare modes", () => {
@@ -13,54 +18,57 @@ describe("isGitCompareMode", () => {
   });
 });
 
-describe("resolveChangesCompareMode", () => {
-  it("uses a checkpoint capture when the host advertises checkpoints", () => {
-    expect(
-      resolveChangesCompareMode({
-        checkpointsEnabled: true,
-        turnDiffsEnabled: false,
-        captureSelection: { kind: "checkpoint" },
-        gitDiffMode: "uncommitted",
-      }),
-    ).toBe("checkpoint");
+describe("compare selections", () => {
+  it("derives a git selection from checkout dirtiness", () => {
+    expect(deriveGitCompareSelection(true)).toEqual({ kind: "uncommitted" });
+    expect(deriveGitCompareSelection(false)).toEqual({ kind: "base" });
   });
 
-  it("keeps the git compare mode when checkpoints are off or unset", () => {
-    expect(
-      resolveChangesCompareMode({
-        checkpointsEnabled: false,
-        turnDiffsEnabled: false,
-        captureSelection: { kind: "checkpoint" },
-        gitDiffMode: "base",
-      }),
-    ).toBe("base");
-    expect(
-      resolveChangesCompareMode({
-        checkpointsEnabled: true,
-        turnDiffsEnabled: true,
-        captureSelection: null,
-        gitDiffMode: "uncommitted",
-      }),
-    ).toBe("uncommitted");
+  it("identifies only git selections as dirty-state-bound", () => {
+    expect(isGitCompareSelection({ kind: "uncommitted" })).toBe(true);
+    expect(isGitCompareSelection({ kind: "base" })).toBe(true);
+    expect(isGitCompareSelection({ kind: "checkpoint" })).toBe(false);
+    expect(isGitCompareSelection({ kind: "turn", agentId: "agent-1" })).toBe(false);
   });
 
-  it("uses a pinned turn only when the host advertises turn diffs", () => {
-    const captureSelection = { kind: "turn", agentId: "agent-1" } as const;
+  it("keeps a checkpoint selection when the host advertises checkpoints", () => {
     expect(
-      resolveChangesCompareMode({
-        checkpointsEnabled: false,
-        turnDiffsEnabled: true,
-        captureSelection,
-        gitDiffMode: "uncommitted",
-      }),
-    ).toBe("turn");
-    expect(
-      resolveChangesCompareMode({
+      resolveChangesCompareSelection({
         checkpointsEnabled: true,
         turnDiffsEnabled: false,
-        captureSelection,
-        gitDiffMode: "base",
+        selection: { kind: "checkpoint" },
+        derivedGitSelection: { kind: "uncommitted" },
       }),
-    ).toBe("base");
+    ).toEqual({ kind: "checkpoint" });
+  });
+
+  it("falls back to the derived git selection when a capture feature is absent", () => {
+    expect(
+      resolveChangesCompareSelection({
+        checkpointsEnabled: false,
+        turnDiffsEnabled: false,
+        selection: { kind: "checkpoint" },
+        derivedGitSelection: { kind: "base" },
+      }),
+    ).toEqual({ kind: "base" });
+    expect(
+      resolveChangesCompareSelection({
+        checkpointsEnabled: true,
+        turnDiffsEnabled: false,
+        selection: { kind: "turn", agentId: "agent-1" },
+        derivedGitSelection: { kind: "uncommitted" },
+      }),
+    ).toEqual({ kind: "uncommitted" });
+  });
+
+  it("keeps the agent pinned in a supported latest-turn selection", () => {
+    expect(
+      resolveChangesCompareSelection({
+        checkpointsEnabled: false,
+        turnDiffsEnabled: true,
+        selection: { kind: "turn", agentId: "agent-1" },
+        derivedGitSelection: { kind: "uncommitted" },
+      }),
+    ).toEqual({ kind: "turn", agentId: "agent-1" });
   });
 });

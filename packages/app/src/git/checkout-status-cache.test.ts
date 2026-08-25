@@ -90,7 +90,7 @@ function checkoutStatusUpdate(
 function setDiffModeOverride(isDirtyAtSelection: boolean): void {
   useReviewDraftStore.getState().setDiffModeOverride({
     scopeKey: "review:scope",
-    override: { serverId, cwd, mode: "base", isDirtyAtSelection },
+    override: { serverId, cwd, selection: { kind: "base" }, isDirtyAtSelection },
   });
 }
 
