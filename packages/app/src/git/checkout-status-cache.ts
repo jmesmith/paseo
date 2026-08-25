@@ -30,7 +30,9 @@ function applyCheckoutStatusSelectionReactions(
     cwd: payload.cwd,
     isDirty: payload.isGit && payload.isDirty,
   });
-  if (!payload.checkpointBaseline) {
+  const hasAuthoritativeBaselineAbsence =
+    payload.error === null && payload.checkpointBaseline === undefined;
+  if (hasAuthoritativeBaselineAbsence) {
     resetCheckpointSelections({ serverId, cwd: payload.cwd });
   }
 }

@@ -128,6 +128,23 @@ describe("fetchCheckoutStatus", () => {
 
     expect(useReviewDraftStore.getState().diffModeOverrides["review:scope"]).toBeUndefined();
   });
+
+  it("preserves checkpoint selections when a fetched status reports an error", async () => {
+    setCheckpointOverride("compare-selection:left");
+    const client = {
+      getCheckoutStatus: vi.fn(async () =>
+        checkoutStatus({
+          error: { code: "UNKNOWN", message: "Status temporarily unavailable" },
+        }),
+      ),
+    };
+
+    await fetchCheckoutStatus({ client, serverId, cwd });
+
+    expect(
+      useReviewDraftStore.getState().diffModeOverrides["compare-selection:left"],
+    ).toBeDefined();
+  });
 });
 
 describe("ensureCheckoutStatus", () => {
@@ -282,6 +299,25 @@ describe("applyCheckoutStatusUpdateFromEvent", () => {
     expect(overrides["compare-selection:left"]).toBeUndefined();
     expect(overrides["compare-selection:right"]).toBeUndefined();
     expect(overrides["compare-selection:other-checkout"]).toBeDefined();
+  });
+
+  it("preserves checkpoint selections when a pushed status reports an error", () => {
+    const queryClient = createQueryClient();
+    setCheckpointOverride("compare-selection:left");
+
+    applyCheckoutStatusUpdateFromEvent({
+      queryClient,
+      serverId,
+      message: checkoutStatusUpdate(
+        checkoutStatus({
+          error: { code: "UNKNOWN", message: "Status temporarily unavailable" },
+        }),
+      ),
+    });
+
+    expect(
+      useReviewDraftStore.getState().diffModeOverrides["compare-selection:left"],
+    ).toBeDefined();
   });
 
   it("keeps checkpoint selections while status names the current baseline", () => {
