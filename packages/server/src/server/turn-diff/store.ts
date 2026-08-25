@@ -121,6 +121,7 @@ export class TurnDiffStore {
         ) {
           reconciled = {
             ...reconciled,
+            outcome: "captureFailed",
             endTree: null,
             captureFailureReason: "missing_end_ref",
           };

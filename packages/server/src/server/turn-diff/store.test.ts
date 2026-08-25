@@ -163,7 +163,7 @@ describe("TurnDiffStore", () => {
 
   test.each([
     { edge: "start" as const, expectedOutcome: "captureFailed", reason: "missing_start_ref" },
-    { edge: "end" as const, expectedOutcome: "completed", reason: "missing_end_ref" },
+    { edge: "end" as const, expectedOutcome: "captureFailed", reason: "missing_end_ref" },
   ])("marks a record when its $edge ref is missing", async (input) => {
     const gitCommonDir = git(repo, ["rev-parse", "--absolute-git-dir"]);
     const treeOid = git(repo, ["rev-parse", "HEAD^{tree}"]);
