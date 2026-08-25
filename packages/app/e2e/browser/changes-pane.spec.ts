@@ -2,6 +2,13 @@ import { execFileSync } from "node:child_process";
 import { readFile, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { type Locator, type Page } from "@playwright/test";
+import {
+  ServerInfoStatusPayloadSchema,
+  WSInboundMessageSchema,
+  WSOutboundMessageSchema,
+  type WSInboundMessage,
+  type WSOutboundMessage,
+} from "@getpaseo/protocol/messages";
 import { buildHostWorkspaceRoute, buildSettingsSectionRoute } from "../../src/utils/host-routes";
 import { test, expect } from "../support/fixtures";
 import { daemonWsRoutePattern } from "../support/helpers/daemon-port";
@@ -30,6 +37,16 @@ interface CleanupTask {
 const cleanupTasks: CleanupTask[] = [];
 const APP_SETTINGS_KEY = "@paseo:app-settings";
 
+function parseInboundEnvelope(message: string): WSInboundMessage | null {
+  const parsed = WSInboundMessageSchema.safeParse(JSON.parse(message));
+  return parsed.success ? parsed.data : null;
+}
+
+function parseOutboundEnvelope(message: string): WSOutboundMessage | null {
+  const parsed = WSOutboundMessageSchema.safeParse(JSON.parse(message));
+  return parsed.success ? parsed.data : null;
+}
+
 function changesTree(page: Page) {
   return page.getByTestId("changes-tree-rail-tree");
 }
@@ -54,10 +71,11 @@ async function failNextDiscardRequest(page: Page): Promise<void> {
     const serverSocket = browserSocket.connectToServer();
     browserSocket.onMessage((message) => {
       if (typeof message === "string") {
-        const envelope = JSON.parse(message) as {
-          message?: { type?: string; cwd?: string; requestId?: string };
-        };
-        if (envelope.message?.type === "checkout.discard_changes.request") {
+        const envelope = parseInboundEnvelope(message);
+        if (
+          envelope?.type === "session" &&
+          envelope.message.type === "checkout.discard_changes.request"
+        ) {
           browserSocket.send(
             JSON.stringify({
               type: "session",
@@ -90,22 +108,18 @@ async function hideCheckoutCheckpoints(page: Page): Promise<void> {
         browserSocket.send(message);
         return;
       }
-      const envelope = JSON.parse(message) as {
-        message?: {
-          type?: string;
-          payload?: { status?: string; features?: Record<string, unknown> };
-        };
-      };
-      if (
-        envelope.message?.type === "status" &&
-        envelope.message.payload?.status === "server_info"
-      ) {
-        envelope.message.payload.features = {
-          ...envelope.message.payload.features,
-          checkoutCheckpoints: false,
-        };
+      const envelope = parseOutboundEnvelope(message);
+      if (envelope?.type === "session" && envelope.message.type === "status") {
+        const serverInfo = ServerInfoStatusPayloadSchema.safeParse(envelope.message.payload);
+        if (serverInfo.success) {
+          serverInfo.data.features = {
+            ...serverInfo.data.features,
+            checkoutCheckpoints: false,
+          };
+          envelope.message.payload = serverInfo.data;
+        }
       }
-      browserSocket.send(JSON.stringify(envelope));
+      browserSocket.send(envelope ? JSON.stringify(envelope) : message);
     });
   });
 }
@@ -119,19 +133,15 @@ async function hideTurnDiffs(page: Page): Promise<void> {
         browserSocket.send(message);
         return;
       }
-      const envelope = JSON.parse(message) as {
-        message?: {
-          type?: string;
-          payload?: { status?: string; features?: Record<string, unknown> };
-        };
-      };
-      if (
-        envelope.message?.type === "status" &&
-        envelope.message.payload?.status === "server_info"
-      ) {
-        delete envelope.message.payload.features?.turnDiffs;
+      const envelope = parseOutboundEnvelope(message);
+      if (envelope?.type === "session" && envelope.message.type === "status") {
+        const serverInfo = ServerInfoStatusPayloadSchema.safeParse(envelope.message.payload);
+        if (serverInfo.success) {
+          delete serverInfo.data.features?.turnDiffs;
+          envelope.message.payload = serverInfo.data;
+        }
       }
-      browserSocket.send(JSON.stringify(envelope));
+      browserSocket.send(envelope ? JSON.stringify(envelope) : message);
     });
   });
 }
@@ -151,14 +161,8 @@ async function overrideTurnDiffResponse(
     const serverSocket = browserSocket.connectToServer();
     browserSocket.onMessage((message) => {
       if (typeof message === "string") {
-        const envelope = JSON.parse(message) as {
-          message?: {
-            type?: string;
-            subscriptionId?: string;
-            compare?: { mode?: string };
-          };
-        };
-        const request = envelope.message;
+        const envelope = parseInboundEnvelope(message);
+        const request = envelope?.type === "session" ? envelope.message : null;
         if (
           request?.type === "subscribe_checkout_diff_request" &&
           request.compare?.mode === "turn" &&
@@ -174,43 +178,32 @@ async function overrideTurnDiffResponse(
         browserSocket.send(message);
         return;
       }
-      const envelope = JSON.parse(message) as {
-        message?: {
-          type?: string;
-          payload?: {
-            subscriptionId?: string;
-            files?: unknown[];
-            error?: unknown;
-            diffTooLarge?: boolean;
-            turnState?: string;
-          };
-        };
-      };
-      const response = envelope.message;
-      const subscriptionId = response?.payload?.subscriptionId;
+      const envelope = parseOutboundEnvelope(message);
+      const response = envelope?.type === "session" ? envelope.message : null;
       if (
-        (response?.type === "subscribe_checkout_diff_response" ||
-          response?.type === "checkout_diff_update") &&
-        subscriptionId &&
-        turnSubscriptionIds.has(subscriptionId)
+        response?.type === "subscribe_checkout_diff_response" ||
+        response?.type === "checkout_diff_update"
       ) {
-        const payload = response.payload!;
-        payload.files = [];
-        payload.error = responseOverride.errorMessage
-          ? { code: "UNKNOWN", message: responseOverride.errorMessage }
-          : null;
-        if (responseOverride.diffTooLarge === undefined) {
-          delete payload.diffTooLarge;
-        } else {
-          payload.diffTooLarge = responseOverride.diffTooLarge;
-        }
-        if (responseOverride.turnState === undefined) {
-          delete payload.turnState;
-        } else {
-          payload.turnState = responseOverride.turnState;
+        const subscriptionId = response.payload.subscriptionId;
+        if (turnSubscriptionIds.has(subscriptionId)) {
+          const payload = response.payload;
+          payload.files = [];
+          payload.error = responseOverride.errorMessage
+            ? { code: "UNKNOWN", message: responseOverride.errorMessage }
+            : null;
+          if (responseOverride.diffTooLarge === undefined) {
+            delete payload.diffTooLarge;
+          } else {
+            payload.diffTooLarge = responseOverride.diffTooLarge;
+          }
+          if (responseOverride.turnState === undefined) {
+            delete payload.turnState;
+          } else {
+            payload.turnState = responseOverride.turnState;
+          }
         }
       }
-      browserSocket.send(JSON.stringify(envelope));
+      browserSocket.send(envelope ? JSON.stringify(envelope) : message);
     });
   });
 }
@@ -219,10 +212,11 @@ function isCheckpointCreateRequest(message: string): {
   cwd?: string;
   requestId?: string;
 } | null {
-  const envelope = JSON.parse(message) as {
-    message?: { type?: string; cwd?: string; requestId?: string };
-  };
-  if (envelope.message?.type !== "checkout.checkpoint.create.request") {
+  const envelope = parseInboundEnvelope(message);
+  if (
+    envelope?.type !== "session" ||
+    envelope.message.type !== "checkout.checkpoint.create.request"
+  ) {
     return null;
   }
   return { cwd: envelope.message.cwd, requestId: envelope.message.requestId };
@@ -1979,7 +1973,16 @@ async function expectStoredCodeFontSize(page: Page, codeFontSize: number): Promi
       if (!raw) {
         return null;
       }
-      return (JSON.parse(raw) as { codeFontSize?: number }).codeFontSize ?? null;
+      const settings: unknown = JSON.parse(raw);
+      if (
+        typeof settings !== "object" ||
+        settings === null ||
+        !("codeFontSize" in settings) ||
+        typeof settings.codeFontSize !== "number"
+      ) {
+        return null;
+      }
+      return settings.codeFontSize;
     })
     .toBe(codeFontSize);
 }
