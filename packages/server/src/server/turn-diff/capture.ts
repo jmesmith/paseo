@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { chmod, copyFile, mkdir, readFile, readdir, realpath, rm, stat } from "node:fs/promises";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { z } from "zod";
 import { resolveGitRevParsePath } from "../../utils/git-rev-parse-path.js";
 import { expandTilde } from "../../utils/path.js";
@@ -78,6 +78,12 @@ interface CaptureTreeResult {
   captureCompletedAt: number;
 }
 
+interface IgnorePathState {
+  gitignorePaths: string[];
+  fingerprintPaths: string[];
+  fingerprint: string;
+}
+
 interface CaptureDeadlineScheduler {
   schedule(callback: () => void, delayMs: number): () => void;
 }
@@ -101,6 +107,8 @@ const defaultCaptureRuntime: CaptureRuntime = {
 
 const captureQueues = new Map<string, CaptureQueue>();
 const nowCaptures = new Map<string, Promise<EphemeralWorktreeCaptureResult>>();
+const worktreeIdentityByCwd = new Map<string, WorktreeIdentity>();
+const ignorePathsByWorktree = new Map<string, IgnorePathState>();
 
 interface CapturedTree {
   treeOid: string;
@@ -181,6 +189,14 @@ function hashPath(path: string): string {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function worktreeIdentityKey(identity: WorktreeIdentity): string {
+  return `${identity.gitCommonDir}\0${identity.worktreeRoot}`;
+}
+
+function cwdIdentityKey(cwd: string): string {
+  return resolve(expandTilde(cwd));
 }
 
 function isMissingFile(error: unknown): boolean {
@@ -382,6 +398,9 @@ async function resolveWorktreeIdentityBeforeDeadline(input: {
   runtime: CaptureRuntime;
   purpose: CapturePurpose | "now";
 }): Promise<WorktreeIdentity> {
+  const cacheKey = cwdIdentityKey(input.cwd);
+  const cached = worktreeIdentityByCwd.get(cacheKey);
+  if (cached) return cached;
   const gitInput = {
     cwd: input.cwd,
     attempt: input.attempt,
@@ -402,10 +421,15 @@ async function resolveWorktreeIdentityBeforeDeadline(input: {
     realpath(resolve(worktreeOutput)),
     realpath(commonDir),
   ]);
-  return { worktreeRoot, gitCommonDir };
+  const identity = { worktreeRoot, gitCommonDir };
+  worktreeIdentityByCwd.set(cacheKey, identity);
+  return identity;
 }
 
 export async function resolveWorktreeIdentity(cwd: string): Promise<WorktreeIdentity> {
+  const cacheKey = cwdIdentityKey(cwd);
+  const cached = worktreeIdentityByCwd.get(cacheKey);
+  if (cached) return cached;
   const identity = await runGitCommand(["rev-parse", "--show-toplevel", "--git-common-dir"], {
     cwd,
   });
@@ -418,7 +442,9 @@ export async function resolveWorktreeIdentity(cwd: string): Promise<WorktreeIden
     realpath(resolve(worktreeRootOutput)),
     realpath(gitCommonDir),
   ]);
-  return { worktreeRoot, gitCommonDir: canonicalGitCommonDir };
+  const resolvedIdentity = { worktreeRoot, gitCommonDir: canonicalGitCommonDir };
+  worktreeIdentityByCwd.set(cacheKey, resolvedIdentity);
+  return resolvedIdentity;
 }
 
 export function getCaptureIndexPath(input: {
@@ -486,16 +512,29 @@ async function readCaptureIndexMetadata(indexPath: string): Promise<CaptureIndex
   }
 }
 
-async function readFingerprintFile(path: string): Promise<string> {
-  try {
-    return await readFile(path, "utf8");
-  } catch (error) {
-    if (isMissingFile(error)) return "<missing>";
-    throw error;
+async function statIgnorePaths(paths: string[]): Promise<{
+  fingerprint: string;
+  missingPaths: Set<string>;
+}> {
+  const hash = createHash("sha256");
+  const missingPaths = new Set<string>();
+  for (const path of paths) {
+    hash.update(path);
+    hash.update("\0");
+    try {
+      const file = await stat(path);
+      hash.update(`${file.mtimeMs}\0${file.size}`);
+    } catch (error) {
+      if (!isMissingFile(error)) throw error;
+      missingPaths.add(path);
+      hash.update("<missing>");
+    }
+    hash.update("\0");
   }
+  return { fingerprint: hash.digest("hex"), missingPaths };
 }
 
-async function computeIgnoreFingerprint(input: CaptureTreeInput): Promise<string> {
+async function discoverIgnorePaths(input: CaptureTreeInput): Promise<IgnorePathState> {
   const gitInput = {
     cwd: input.identity.worktreeRoot,
     attempt: input.attempt,
@@ -536,14 +575,55 @@ async function computeIgnoreFingerprint(input: CaptureTreeInput): Promise<string
     join(input.identity.gitCommonDir, "info", "exclude"),
     ...(excludesPath ? [excludesPath] : []),
   ];
-  const hash = createHash("sha256");
-  for (const path of paths) {
-    hash.update(path);
-    hash.update("\0");
-    hash.update(await readFingerprintFile(path));
-    hash.update("\0");
+  const { fingerprint } = await statIgnorePaths(paths);
+  return { gitignorePaths, fingerprintPaths: paths, fingerprint };
+}
+
+async function computeIgnoreFingerprint(input: CaptureTreeInput): Promise<IgnorePathState> {
+  const cacheKey = worktreeIdentityKey(input.identity);
+  let state = ignorePathsByWorktree.get(cacheKey);
+  if (!state) {
+    state = await discoverIgnorePaths(input);
+    ignorePathsByWorktree.set(cacheKey, state);
+    return state;
   }
-  return hash.digest("hex");
+
+  const checked = await statIgnorePaths(state.fingerprintPaths);
+  const missingGitignore = state.gitignorePaths.some((path) =>
+    checked.missingPaths.has(resolve(input.identity.worktreeRoot, path)),
+  );
+  if (missingGitignore) {
+    state = await discoverIgnorePaths(input);
+  } else {
+    state = { ...state, fingerprint: checked.fingerprint };
+  }
+  ignorePathsByWorktree.set(cacheKey, state);
+  return state;
+}
+
+function gitignorePathsFromAddOutput(output: string): string[] {
+  const paths: string[] = [];
+  for (const line of output.split("\n")) {
+    const firstQuote = line.indexOf("'");
+    const lastQuote = line.lastIndexOf("'");
+    if (firstQuote < 0 || lastQuote <= firstQuote) continue;
+    const path = line.slice(firstQuote + 1, lastQuote);
+    if (basename(path) === ".gitignore") paths.push(path);
+  }
+  return paths;
+}
+
+async function addOutputChangesGitignorePaths(input: {
+  output: string;
+  identity: WorktreeIdentity;
+  knownPaths: string[];
+}): Promise<boolean> {
+  const knownPaths = new Set(input.knownPaths);
+  for (const path of gitignorePathsFromAddOutput(input.output)) {
+    const exists = await pathExists(resolve(input.identity.worktreeRoot, path));
+    if (knownPaths.has(path) !== exists) return true;
+  }
+  return false;
 }
 
 async function resolveRealIndexPath(input: CaptureTreeInput): Promise<string | null> {
@@ -622,23 +702,43 @@ async function captureTree(input: CaptureTreeInput): Promise<CaptureTreeResult> 
     });
     await mkdir(dirname(indexPath), { recursive: true, mode: 0o700 });
     await rm(`${indexPath}.lock`, { force: true });
-    const ignoreFingerprint = await computeIgnoreFingerprint(input);
+    let ignoreState = await computeIgnoreFingerprint(input);
     const metadata = await readCaptureIndexMetadata(indexPath);
     const shouldSeed =
       !(await pathExists(indexPath)) ||
-      metadata?.ignoreFingerprint !== ignoreFingerprint ||
+      metadata?.ignoreFingerprint !== ignoreState.fingerprint ||
       metadata.gitCommonDir !== input.identity.gitCommonDir ||
       metadata.worktreeRoot !== input.identity.worktreeRoot;
     if (shouldSeed) await seedCaptureIndex(input, indexPath);
-    await runCaptureGit({
+    const addOutput = await runCaptureGit({
       cwd: input.identity.worktreeRoot,
-      args: ["add", "-A"],
+      args: ["add", "-A", "--verbose"],
       attempt: input.attempt,
       timing: input.timing,
       runtime: input.runtime,
       purpose: input.purpose,
       envOverlay,
     });
+    if (
+      await addOutputChangesGitignorePaths({
+        output: addOutput,
+        identity: input.identity,
+        knownPaths: ignoreState.gitignorePaths,
+      })
+    ) {
+      ignorePathsByWorktree.delete(worktreeIdentityKey(input.identity));
+      ignoreState = await computeIgnoreFingerprint(input);
+      await seedCaptureIndex(input, indexPath);
+      await runCaptureGit({
+        cwd: input.identity.worktreeRoot,
+        args: ["add", "-A"],
+        attempt: input.attempt,
+        timing: input.timing,
+        runtime: input.runtime,
+        purpose: input.purpose,
+        envOverlay,
+      });
+    }
     const treeOid = await runCaptureGit({
       cwd: input.identity.worktreeRoot,
       args: ["write-tree"],
@@ -650,12 +750,13 @@ async function captureTree(input: CaptureTreeInput): Promise<CaptureTreeResult> 
     });
     await chmod(indexPath, 0o600);
     await writeJsonFileAtomic(captureIndexMetadataPath(indexPath), {
-      ignoreFingerprint,
+      ignoreFingerprint: ignoreState.fingerprint,
       gitCommonDir: input.identity.gitCommonDir,
       worktreeRoot: input.identity.worktreeRoot,
     });
     return { treeOid, captureCompletedAt: input.runtime.now() };
   } catch (error) {
+    ignorePathsByWorktree.delete(worktreeIdentityKey(input.identity));
     await invalidateCaptureIndex(indexPath);
     throw error;
   }
@@ -758,6 +859,7 @@ export async function captureWorktree(input: CaptureWorktreeInput): Promise<Work
       captureCompletedAt: tree.captureCompletedAt,
     };
   } catch (error) {
+    worktreeIdentityByCwd.delete(cwdIdentityKey(input.cwd));
     return captureFailure({ error, attempt, runtime });
   } finally {
     attempt.cancelDeadline();
@@ -821,6 +923,7 @@ export async function captureWorktreeNow(
       }
     }
   } catch (error) {
+    worktreeIdentityByCwd.delete(cwdIdentityKey(input.cwd));
     return captureFailure({ error, attempt, runtime });
   } finally {
     attempt.cancelDeadline();

@@ -214,6 +214,18 @@ describe("turn diff capture", () => {
       ".gitignore",
       "tracked.txt",
     ]);
+
+    rmSync(join(repo, ".gitignore"));
+    const afterRemoval = requireCapture(
+      await captureWorktree({
+        cwd: repo,
+        paseoHome,
+        serverId: "srv_test",
+        captureId: "after-ignore-removal",
+        runtime: TEST_RUNTIME,
+      }),
+    );
+    expect(git(repo, ["show", `${afterRemoval.treeOid}:temporary.secret`])).toBe("secret");
   });
 
   test("reuses the capture index after HEAD changes", async () => {
@@ -244,6 +256,17 @@ describe("turn diff capture", () => {
 
     expect(git(repo, ["show", `${afterCommit.treeOid}:tracked.txt`])).toBe("next commit");
     expect(metrics.commands.filter((command) => command.args[0] === "read-tree")).toEqual([]);
+    expect(
+      metrics.commands.filter(
+        (command) => command.args[0] === "rev-parse" && command.args.includes("--git-common-dir"),
+      ),
+    ).toEqual([]);
+    expect(metrics.commands.filter((command) => command.args[0] === "ls-files")).toEqual([]);
+    expect(
+      metrics.commands.filter(
+        (command) => command.args[0] === "config" && command.args.includes("core.excludesFile"),
+      ),
+    ).toEqual([]);
   });
 
   test("uses a read-tree seed for a split real index", async () => {
@@ -392,13 +415,11 @@ describe("turn diff capture", () => {
     const addStarted = deferred<void>();
     let addCount = 0;
     let commonDirCount = 0;
-    const secondIdentityResolved = deferred<void>();
     const runtime: CaptureRuntime = {
       ...TEST_RUNTIME,
       runGit: async (args, options) => {
         if (args[0] === "rev-parse" && args.includes("--git-common-dir")) {
           commonDirCount += 1;
-          if (commonDirCount === 2) secondIdentityResolved.resolve();
         }
         if (args[0] === "add") {
           addCount += 1;
@@ -412,31 +433,25 @@ describe("turn diff capture", () => {
     const first = captureWorktreeNow({ cwd: repo, paseoHome, runtime });
     await addStarted.promise;
     const second = captureWorktreeNow({ cwd: repo, paseoHome, runtime });
-    await secondIdentityResolved.promise;
+    await Promise.resolve();
     releaseAdd.resolve();
     const [firstResult, secondResult] = await Promise.all([first, second]);
 
     expect(firstResult.status).toBe("captured");
     expect(secondResult).toEqual(firstResult);
     expect(addCount).toBe(1);
+    expect(commonDirCount).toBe(1);
   });
 
   test("runs a queued start capture before a pending now capture", async () => {
     const releaseBlocker = deferred<void>();
     const blockerStarted = deferred<void>();
-    const nowIdentityResolved = deferred<void>();
     const startIdentityResolved = deferred<void>();
     const events: string[] = [];
-    let commonDirAfterBlocker = 0;
     let shouldBlockFirstAdd = true;
     const runtime: CaptureRuntime = {
       ...TEST_RUNTIME,
       runGit: async (args, options) => {
-        if (args[0] === "rev-parse" && args.includes("--git-common-dir")) {
-          commonDirAfterBlocker += 1;
-          if (commonDirAfterBlocker === 2) nowIdentityResolved.resolve();
-          if (commonDirAfterBlocker === 3) startIdentityResolved.resolve();
-        }
         if (args[0] === "add" && shouldBlockFirstAdd) {
           shouldBlockFirstAdd = false;
           blockerStarted.resolve();
@@ -457,7 +472,7 @@ describe("turn diff capture", () => {
     });
     await blockerStarted.promise;
     const now = captureWorktreeNow({ cwd: repo, paseoHome, runtime });
-    await nowIdentityResolved.promise;
+    await Promise.resolve();
     const start = captureWorktree({
       cwd: repo,
       paseoHome,
@@ -465,8 +480,12 @@ describe("turn diff capture", () => {
       captureId: "start",
       purpose: "start",
       runtime,
+      onPhase: async (phase) => {
+        if (phase.phase === "identity_resolved") startIdentityResolved.resolve();
+      },
     });
     await startIdentityResolved.promise;
+    await Promise.resolve();
     releaseBlocker.resolve();
     await Promise.all([blocker, now, start]);
 
