@@ -1728,6 +1728,10 @@ test("Changes clears a set-baseline failure when the compare mode changes", asyn
   await panel.getByTestId("changes-diff-status-trigger").click();
   await page.getByTestId("changes-diff-mode-uncommitted").click();
   await expect(page.getByTestId("changes-retry-error")).toHaveCount(0);
+
+  await panel.getByTestId("changes-diff-status-trigger").click();
+  await page.getByTestId("changes-diff-mode-base").click();
+  await expect(page.getByTestId("changes-retry-error")).toHaveCount(0);
 });
 
 test("Changes shows No changes since baseline when the checkpoint matches HEAD", async ({

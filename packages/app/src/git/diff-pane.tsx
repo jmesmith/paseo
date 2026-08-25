@@ -295,6 +295,16 @@ function resolveChangesFilePress(
   return host === "explorer" ? onChangesFilePress : undefined;
 }
 
+interface BaselineActionOwner {
+  contextKey: string;
+}
+
+interface BaselineActionError {
+  owner: BaselineActionOwner;
+  action: "set" | "clear";
+  message: string;
+}
+
 function useBaselineActions({
   serverId,
   cwd,
@@ -320,15 +330,15 @@ function useBaselineActions({
       s.getStatus({ serverId, cwd, actionId: "clear-checkpoint" }),
     ) === "pending";
   const actionContextKey = `${serverId}\u0000${cwd}\u0000${diffMode}`;
-  const currentActionContextKey = useRef(actionContextKey);
-  currentActionContextKey.current = actionContextKey;
+  const actionOwner = useMemo<BaselineActionOwner>(
+    () => ({ contextKey: actionContextKey }),
+    [actionContextKey],
+  );
+  const currentActionOwner = useRef(actionOwner);
+  currentActionOwner.current = actionOwner;
   const currentDiffMode = useRef(diffMode);
   currentDiffMode.current = diffMode;
-  const [actionError, setActionError] = useState<{
-    contextKey: string;
-    action: "set" | "clear";
-    message: string;
-  } | null>(null);
+  const [actionError, setActionError] = useState<BaselineActionError | null>(null);
   const dismissActionError = useCallback(() => {
     setActionError(null);
   }, []);
@@ -336,16 +346,16 @@ function useBaselineActions({
     if (isSettingCheckpoint || isClearingCheckpoint) {
       return;
     }
-    const startedInContext = `${actionContextKey}\u0000set`;
+    const startedBy = actionOwner;
     setActionError(null);
     void (async () => {
       try {
         await runSetCheckpoint({ serverId, cwd });
         onBaselineSet();
       } catch (error) {
-        if (`${currentActionContextKey.current}\u0000set` === startedInContext) {
+        if (currentActionOwner.current === startedBy) {
           setActionError({
-            contextKey: startedInContext,
+            owner: startedBy,
             action: "set",
             message:
               error instanceof Error ? error.message : t("workspace.git.diff.failedSetBaseline"),
@@ -354,7 +364,7 @@ function useBaselineActions({
       }
     })();
   }, [
-    actionContextKey,
+    actionOwner,
     cwd,
     isClearingCheckpoint,
     isSettingCheckpoint,
@@ -367,7 +377,7 @@ function useBaselineActions({
     if (isClearingCheckpoint || isSettingCheckpoint) {
       return;
     }
-    const startedInContext = `${actionContextKey}\u0000clear`;
+    const startedBy = actionOwner;
     setActionError(null);
     void (async () => {
       try {
@@ -376,9 +386,9 @@ function useBaselineActions({
           onBaselineCleared();
         }
       } catch (error) {
-        if (`${currentActionContextKey.current}\u0000clear` === startedInContext) {
+        if (currentActionOwner.current === startedBy) {
           setActionError({
-            contextKey: startedInContext,
+            owner: startedBy,
             action: "clear",
             message:
               error instanceof Error ? error.message : t("workspace.git.diff.failedClearBaseline"),
@@ -387,7 +397,7 @@ function useBaselineActions({
       }
     })();
   }, [
-    actionContextKey,
+    actionOwner,
     cwd,
     isClearingCheckpoint,
     isSettingCheckpoint,
@@ -396,10 +406,7 @@ function useBaselineActions({
     serverId,
     t,
   ]);
-  const currentActionError =
-    actionError && actionError.contextKey === `${actionContextKey}\u0000${actionError.action}`
-      ? actionError
-      : null;
+  const currentActionError = actionError?.owner === actionOwner ? actionError : null;
   return {
     isSettingCheckpoint,
     isClearingCheckpoint,
