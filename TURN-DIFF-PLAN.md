@@ -171,7 +171,8 @@ Wire and client ownership lives in:
 - `packages/protocol/src/messages.ts`
 - `packages/client/src/daemon-client.ts`
 - `packages/app/src/review/{state,store}.ts`
-- `packages/app/src/git/{compare-mode,use-working-diff,use-diff-query,diff-pane,query-keys}.ts`
+- `packages/app/src/git/{compare-mode,use-working-diff,use-diff-query,query-keys}.ts`
+- `packages/app/src/git/diff-pane.tsx`
 - `packages/app/src/git/actions-store.ts`
 - `packages/app/src/stores/workspace-layout-actions.ts`
 - `packages/app/src/i18n/resources/*.ts`
