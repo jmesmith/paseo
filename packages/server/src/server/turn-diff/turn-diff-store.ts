@@ -1,13 +1,13 @@
-import { readFile, readdir, rm } from "node:fs/promises";
+import { readFile, readdir, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
-import { ParsedDiffFileSchema, type ParsedDiffFile } from "@getpaseo/protocol/messages";
 import { z } from "zod";
 import { runGitCommand } from "../../utils/run-git-command.js";
 import { writeJsonFileAtomic } from "../atomic-file.js";
 import {
-  releaseWorktreeCapture,
+  buildPaseoCaptureRefName,
+  listCaptureIndexIdentities,
+  type CaptureFailureReason,
   type WorktreeCapture,
-  type WorktreeCapturePhase,
 } from "./capture.js";
 
 export const TURN_DIFF_RETENTION_PER_AGENT = 20;
@@ -23,27 +23,11 @@ const TurnDiffRecordSchema = z.object({
   completedAt: z.string().nullable(),
   outcome: z.string(),
   startTree: z.string().nullable(),
-  resultPath: z.string().nullable(),
-  diffTooLarge: z.boolean(),
+  endTree: z.string().nullable(),
+  captureFailureReason: z.string().nullable(),
 });
 
 export type TurnDiffRecord = z.infer<typeof TurnDiffRecordSchema>;
-
-const TurnDiffJournalSchema = z.object({
-  phase: z.enum([
-    "capture_started",
-    "capture_prepared",
-    "finalize_prepared",
-    "diff_persisted",
-    "record_finalized",
-    "delete_prepared",
-  ]),
-  refName: z.string(),
-  treeOid: z.string().nullable(),
-  record: TurnDiffRecordSchema,
-});
-
-type TurnDiffJournal = z.infer<typeof TurnDiffJournalSchema>;
 
 export interface TurnDiffStoreOptions {
   paseoHome: string;
@@ -51,47 +35,45 @@ export interface TurnDiffStoreOptions {
   now?: () => Date;
 }
 
-interface StageCaptureInput {
-  turnRecordId: string;
-  agentId: string;
-  startedAt: string;
-  phase: WorktreeCapturePhase;
-}
-
-interface CommitCapturedTurnInput {
+interface CreateCapturedTurnInput {
   turnRecordId: string;
   agentId: string;
   startedAt: string;
   capture: WorktreeCapture;
 }
 
-interface CompleteTurnInput {
-  turnRecordId: string;
-  completedAt: string;
-  outcome: string;
-  files: ParsedDiffFile[];
-  diffTooLarge: boolean;
-}
-
-interface CaptureFailedInput {
+interface CreateCaptureFailedInput {
   turnRecordId: string;
   agentId: string;
   startedAt: string;
   worktreeRoot: string;
   gitCommonDir: string;
-  refMayExist: boolean;
+  reason: CaptureFailureReason;
 }
 
-const FrozenDiffSchema = z.array(ParsedDiffFileSchema);
+interface FinishTurnInput {
+  turnRecordId: string;
+  completedAt: string;
+  outcome: string;
+  endCapture: WorktreeCapture | null;
+  captureFailureReason?: CaptureFailureReason;
+}
 
 function isMissingFile(error: unknown): boolean {
   return error instanceof Error && "code" in error && error.code === "ENOENT";
 }
 
+export function turnCaptureId(
+  agentId: string,
+  turnRecordId: string,
+  edge: "start" | "end",
+): string {
+  return `turns/${agentId}/${turnRecordId}/${edge}`;
+}
+
 export class TurnDiffStore {
-  private readonly root: string;
+  private readonly paseoHome: string;
   private readonly recordsRoot: string;
-  private readonly journalsRoot: string;
   private readonly serverId: string;
   private readonly now: () => Date;
   private readonly records = new Map<string, TurnDiffRecord>();
@@ -99,9 +81,8 @@ export class TurnDiffStore {
   private initialized = false;
 
   constructor(options: TurnDiffStoreOptions) {
-    this.root = join(options.paseoHome, "turn-diffs");
-    this.recordsRoot = join(this.root, "records");
-    this.journalsRoot = join(this.root, "journal");
+    this.paseoHome = options.paseoHome;
+    this.recordsRoot = join(options.paseoHome, "turn-diffs", "records");
     this.serverId = options.serverId;
     this.now = options.now ?? (() => new Date());
   }
@@ -109,63 +90,51 @@ export class TurnDiffStore {
   async initialize(): Promise<void> {
     await this.serialize(async () => {
       this.records.clear();
-      const gitCommonDirs = new Set<string>();
       for (const filePath of await this.listJsonFiles(this.recordsRoot)) {
         const record = TurnDiffRecordSchema.parse(JSON.parse(await readFile(filePath, "utf8")));
         this.records.set(record.turnRecordId, record);
-        if (record.startTree) gitCommonDirs.add(record.gitCommonDir);
       }
-      for (const filePath of await this.listJsonFiles(this.journalsRoot)) {
-        const journal = TurnDiffJournalSchema.parse(JSON.parse(await readFile(filePath, "utf8")));
-        if (journal.treeOid) gitCommonDirs.add(journal.record.gitCommonDir);
-        await this.recoverJournal(journal);
-        await rm(filePath, { force: true });
-      }
+
       for (const record of this.records.values()) {
-        if (record.completedAt === null) {
-          await this.writeRecord({
-            ...record,
+        let reconciled = record;
+        if (reconciled.completedAt === null) {
+          reconciled = {
+            ...reconciled,
             completedAt: this.now().toISOString(),
             outcome: "abandoned",
-            resultPath: null,
-            diffTooLarge: false,
-          });
+          };
         }
-        if (record.startTree) await this.releaseTurnRef(record);
+        if (
+          reconciled.startTree &&
+          !(await this.refMatches(reconciled, "start", reconciled.startTree))
+        ) {
+          reconciled = {
+            ...reconciled,
+            outcome: "captureFailed",
+            startTree: null,
+            endTree: null,
+            captureFailureReason: "missing_start_ref",
+          };
+        } else if (
+          reconciled.endTree &&
+          !(await this.refMatches(reconciled, "end", reconciled.endTree))
+        ) {
+          reconciled = {
+            ...reconciled,
+            endTree: null,
+            captureFailureReason: "missing_end_ref",
+          };
+        }
+        if (reconciled !== record) await this.writeRecord(reconciled);
       }
-      await this.pruneOrphanTurnRefs(gitCommonDirs);
+
+      await this.pruneOrphanTurnRefs();
       await this.pruneRetention();
       this.initialized = true;
     });
   }
 
-  async stageCapture(input: StageCaptureInput): Promise<void> {
-    this.assertInitialized();
-    await this.serialize(async () => {
-      const record: TurnDiffRecord = {
-        turnRecordId: input.turnRecordId,
-        agentId: input.agentId,
-        turnId: null,
-        gitCommonDir: input.phase.gitCommonDir,
-        worktreeRoot: input.phase.worktreeRoot,
-        startedAt: input.startedAt,
-        completedAt: null,
-        outcome: "open",
-        startTree: input.phase.treeOid,
-        resultPath: null,
-        diffTooLarge: false,
-      };
-      const journal: TurnDiffJournal = {
-        phase: input.phase.phase === "identity_resolved" ? "capture_started" : "capture_prepared",
-        refName: input.phase.refName,
-        treeOid: input.phase.treeOid,
-        record,
-      };
-      await writeJsonFileAtomic(this.journalPath(input.turnRecordId), journal);
-    });
-  }
-
-  async commitCapturedTurn(input: CommitCapturedTurnInput): Promise<TurnDiffRecord> {
+  async createCapturedTurn(input: CreateCapturedTurnInput): Promise<TurnDiffRecord> {
     this.assertInitialized();
     return this.serialize(async () => {
       const record: TurnDiffRecord = {
@@ -178,16 +147,15 @@ export class TurnDiffStore {
         completedAt: null,
         outcome: "open",
         startTree: input.capture.treeOid,
-        resultPath: null,
-        diffTooLarge: false,
+        endTree: null,
+        captureFailureReason: null,
       };
       await this.writeRecord(record);
-      await rm(this.journalPath(record.turnRecordId), { force: true });
       return record;
     });
   }
 
-  async commitCaptureFailed(input: CaptureFailedInput): Promise<TurnDiffRecord> {
+  async createCaptureFailed(input: CreateCaptureFailedInput): Promise<TurnDiffRecord> {
     this.assertInitialized();
     return this.serialize(async () => {
       const record: TurnDiffRecord = {
@@ -200,12 +168,10 @@ export class TurnDiffStore {
         completedAt: null,
         outcome: "captureFailed",
         startTree: null,
-        resultPath: null,
-        diffTooLarge: false,
+        endTree: null,
+        captureFailureReason: input.reason,
       };
-      if (input.refMayExist) await this.releaseTurnRef(record);
       await this.writeRecord(record);
-      await rm(this.journalPath(record.turnRecordId), { force: true });
       return record;
     });
   }
@@ -228,31 +194,40 @@ export class TurnDiffStore {
     return (await this.listForAgent(agentId))[0] ?? null;
   }
 
-  async finishWithoutDiff(input: {
-    turnRecordId: string;
-    completedAt: string;
-    outcome: string;
-  }): Promise<TurnDiffRecord> {
+  async finishTurn(input: FinishTurnInput): Promise<TurnDiffRecord> {
+    this.assertInitialized();
+    return this.serialize(async () => {
+      const current = this.requireRecord(input.turnRecordId);
+      if (
+        input.endCapture &&
+        (input.endCapture.gitCommonDir !== current.gitCommonDir ||
+          input.endCapture.worktreeRoot !== current.worktreeRoot)
+      ) {
+        throw new Error(`End capture identity changed for turn ${input.turnRecordId}`);
+      }
+      const completed: TurnDiffRecord = {
+        ...current,
+        completedAt: input.completedAt,
+        outcome: current.startTree ? input.outcome : "captureFailed",
+        endTree: input.endCapture?.treeOid ?? null,
+        captureFailureReason: current.captureFailureReason ?? input.captureFailureReason ?? null,
+      };
+      await this.writeRecord(completed);
+      await this.pruneRetention();
+      return completed;
+    });
+  }
+
+  async abandonTurn(input: { turnRecordId: string; completedAt: string }): Promise<TurnDiffRecord> {
     this.assertInitialized();
     return this.serialize(async () => {
       const current = this.requireRecord(input.turnRecordId);
       const completed: TurnDiffRecord = {
         ...current,
         completedAt: input.completedAt,
-        outcome: input.outcome,
-        resultPath: null,
-        diffTooLarge: false,
+        outcome: current.startTree ? "abandoned" : "captureFailed",
       };
-      await this.writeJournal({
-        phase: "record_finalized",
-        refName: this.refName(completed.turnRecordId),
-        treeOid: completed.startTree,
-        record: completed,
-      });
       await this.writeRecord(completed);
-      if (completed.startTree) await this.releaseTurnRef(completed);
-      await rm(this.journalPath(completed.turnRecordId), { force: true });
-      await rm(this.frozenDiffPath(completed), { force: true });
       await this.pruneRetention();
       return completed;
     });
@@ -262,14 +237,7 @@ export class TurnDiffStore {
     this.assertInitialized();
     await this.serialize(async () => {
       const record = this.records.get(turnRecordId);
-      if (record) {
-        await this.deleteRecord(record);
-        return;
-      }
-      const journal = await this.readJournal(turnRecordId);
-      if (journal?.treeOid) await this.releaseTurnRef(journal.record);
-      if (journal) await rm(this.frozenDiffPath(journal.record), { force: true });
-      await rm(this.journalPath(turnRecordId), { force: true });
+      if (record) await this.deleteRecord(record);
     });
   }
 
@@ -290,88 +258,18 @@ export class TurnDiffStore {
       .sort((left, right) => right.startedAt.localeCompare(left.startedAt));
   }
 
-  async completeTurn(input: CompleteTurnInput): Promise<TurnDiffRecord> {
-    this.assertInitialized();
-    return this.serialize(async () => {
-      const current = this.requireRecord(input.turnRecordId);
-      const files = FrozenDiffSchema.parse(input.files);
-      const resultPath = join("results", current.agentId, `${current.turnRecordId}.json`);
-      await this.writeJournal({
-        phase: "finalize_prepared",
-        refName: this.refName(current.turnRecordId),
-        treeOid: current.startTree,
-        record: current,
-      });
-      await writeJsonFileAtomic(join(this.root, resultPath), files);
-      await this.writeJournal({
-        phase: "diff_persisted",
-        refName: this.refName(current.turnRecordId),
-        treeOid: current.startTree,
-        record: current,
-      });
-      const completed: TurnDiffRecord = {
-        ...current,
-        completedAt: input.completedAt,
-        outcome: input.outcome,
-        resultPath,
-        diffTooLarge: input.diffTooLarge,
-      };
-      await this.writeJournal({
-        phase: "record_finalized",
-        refName: this.refName(current.turnRecordId),
-        treeOid: current.startTree,
-        record: completed,
-      });
-      await this.writeRecord(completed);
-      await this.releaseTurnRef(completed);
-      await rm(this.journalPath(current.turnRecordId), { force: true });
-      await this.pruneRetention();
-      return completed;
-    });
-  }
-
-  async readFrozenDiff(turnRecordId: string): Promise<ParsedDiffFile[] | null> {
-    this.assertInitialized();
-    const record = this.records.get(turnRecordId);
-    if (!record?.resultPath) return null;
-    const content = await readFile(this.frozenDiffPath(record), "utf8");
-    return FrozenDiffSchema.parse(JSON.parse(content));
-  }
-
-  private async recoverJournal(journal: TurnDiffJournal): Promise<void> {
-    if (journal.phase === "delete_prepared") {
-      if (journal.treeOid) await this.releaseTurnRef(journal.record);
-      await rm(this.recordPath(journal.record), { force: true });
-      await rm(this.frozenDiffPath(journal.record), { force: true });
-      this.records.delete(journal.record.turnRecordId);
-      return;
-    }
-    const record = this.records.get(journal.record.turnRecordId);
-    if (journal.phase === "record_finalized" && record && record.completedAt !== null) {
-      if (journal.treeOid) await this.releaseTurnRef(record);
-      return;
-    }
-    await rm(this.frozenDiffPath(journal.record), { force: true });
-    if (record) {
-      await this.writeRecord({
-        ...record,
-        completedAt: this.now().toISOString(),
-        outcome: "abandoned",
-        resultPath: null,
-        diffTooLarge: false,
-      });
-    }
-    if (journal.treeOid) await this.releaseTurnRef(journal.record);
-  }
-
-  private async releaseTurnRef(record: TurnDiffRecord): Promise<void> {
-    await releaseWorktreeCapture({
-      refName: this.refName(record.turnRecordId),
-      worktreeRoot: record.worktreeRoot,
-      gitCommonDir: record.gitCommonDir,
-    }).catch((error) => {
-      if (!isMissingFile(error)) throw error;
-    });
+  private async refMatches(
+    record: TurnDiffRecord,
+    edge: "start" | "end",
+    expectedOid: string,
+  ): Promise<boolean> {
+    if (!(await this.pathExists(record.gitCommonDir))) return false;
+    const refName = this.refName(record, edge);
+    const result = await runGitCommand(
+      ["--git-dir", record.gitCommonDir, "show-ref", "--verify", "--hash", refName],
+      { cwd: record.gitCommonDir, acceptExitCodes: [0, 1, 128] },
+    );
+    return result.exitCode === 0 && result.stdout.trim() === expectedOid;
   }
 
   private async pruneRetention(): Promise<void> {
@@ -380,8 +278,7 @@ export class TurnDiffStore {
     const recordsByAgent = new Map<string, TurnDiffRecord[]>();
     for (const record of this.records.values()) {
       if (record.completedAt === null) continue;
-      const retentionTimestamp = Date.parse(record.completedAt);
-      if (retentionTimestamp < expiredBefore) {
+      if (Date.parse(record.completedAt) < expiredBefore) {
         prunedIds.add(record.turnRecordId);
         continue;
       }
@@ -400,63 +297,63 @@ export class TurnDiffStore {
     }
   }
 
-  private async pruneOrphanTurnRefs(gitCommonDirs: ReadonlySet<string>): Promise<void> {
-    const prefix = `refs/paseo/${this.serverId}/captures/turn-`;
-    const namespace = `refs/paseo/${this.serverId}/captures`;
+  private async pruneOrphanTurnRefs(): Promise<void> {
+    const expectedRefsByGitCommonDir = new Map<string, Set<string>>();
+    const gitCommonDirs = new Set<string>();
+    for (const record of this.records.values()) {
+      if (!record.startTree && !record.endTree) continue;
+      gitCommonDirs.add(record.gitCommonDir);
+      const expectedRefs = expectedRefsByGitCommonDir.get(record.gitCommonDir) ?? new Set<string>();
+      if (record.startTree) expectedRefs.add(this.refName(record, "start"));
+      if (record.endTree) expectedRefs.add(this.refName(record, "end"));
+      expectedRefsByGitCommonDir.set(record.gitCommonDir, expectedRefs);
+    }
+    for (const identity of await listCaptureIndexIdentities(this.paseoHome)) {
+      gitCommonDirs.add(identity.gitCommonDir);
+    }
+
+    const namespace = `refs/paseo/${this.serverId}/turns`;
     for (const gitCommonDir of gitCommonDirs) {
-      let listed;
-      try {
-        listed = await runGitCommand(
-          ["--git-dir", gitCommonDir, "for-each-ref", "--format=%(refname)", namespace],
-          { cwd: gitCommonDir },
-        );
-      } catch (error) {
-        if (isMissingFile(error)) continue;
-        throw error;
-      }
-      const refs = listed.stdout.split("\n").filter((ref) => ref.startsWith(prefix));
-      for (const refName of refs) {
-        await runGitCommand(["--git-dir", gitCommonDir, "update-ref", "-d", refName], {
-          cwd: gitCommonDir,
-        });
+      if (!(await this.pathExists(gitCommonDir))) continue;
+      const expectedRefs = expectedRefsByGitCommonDir.get(gitCommonDir) ?? new Set<string>();
+      const listed = await runGitCommand(
+        ["--git-dir", gitCommonDir, "for-each-ref", "--format=%(refname)", namespace],
+        { cwd: gitCommonDir },
+      );
+      for (const refName of listed.stdout.split("\n").filter(Boolean)) {
+        if (!expectedRefs.has(refName)) await this.deleteRef(gitCommonDir, refName);
       }
     }
   }
 
   private async deleteRecord(record: TurnDiffRecord): Promise<void> {
-    await this.writeJournal({
-      phase: "delete_prepared",
-      refName: this.refName(record.turnRecordId),
-      treeOid: record.startTree,
-      record,
-    });
-    if (record.startTree) await this.releaseTurnRef(record);
     await rm(this.recordPath(record), { force: true });
-    await rm(this.frozenDiffPath(record), { force: true });
     this.records.delete(record.turnRecordId);
-    await rm(this.journalPath(record.turnRecordId), { force: true });
+    if (!(await this.pathExists(record.gitCommonDir))) return;
+    if (record.startTree) await this.deleteRef(record.gitCommonDir, this.refName(record, "start"));
+    if (record.endTree) await this.deleteRef(record.gitCommonDir, this.refName(record, "end"));
+  }
+
+  private async deleteRef(gitCommonDir: string, refName: string): Promise<void> {
+    await runGitCommand(["--git-dir", gitCommonDir, "update-ref", "-d", refName], {
+      cwd: gitCommonDir,
+    });
+  }
+
+  private async pathExists(path: string): Promise<boolean> {
+    try {
+      await stat(path);
+      return true;
+    } catch (error) {
+      if (isMissingFile(error)) return false;
+      throw error;
+    }
   }
 
   private async writeRecord(record: TurnDiffRecord): Promise<void> {
     const parsed = TurnDiffRecordSchema.parse(record);
     await writeJsonFileAtomic(this.recordPath(parsed), parsed);
     this.records.set(parsed.turnRecordId, parsed);
-  }
-
-  private async writeJournal(journal: TurnDiffJournal): Promise<void> {
-    const parsed = TurnDiffJournalSchema.parse(journal);
-    await writeJsonFileAtomic(this.journalPath(parsed.record.turnRecordId), parsed);
-  }
-
-  private async readJournal(turnRecordId: string): Promise<TurnDiffJournal | null> {
-    try {
-      return TurnDiffJournalSchema.parse(
-        JSON.parse(await readFile(this.journalPath(turnRecordId), "utf8")),
-      );
-    } catch (error) {
-      if (isMissingFile(error)) return null;
-      throw error;
-    }
   }
 
   private requireRecord(turnRecordId: string): TurnDiffRecord {
@@ -469,16 +366,14 @@ export class TurnDiffStore {
     return join(this.recordsRoot, record.agentId, `${record.turnRecordId}.json`);
   }
 
-  private frozenDiffPath(record: Pick<TurnDiffRecord, "agentId" | "turnRecordId">): string {
-    return join(this.root, "results", record.agentId, `${record.turnRecordId}.json`);
-  }
-
-  private journalPath(turnRecordId: string): string {
-    return join(this.journalsRoot, `${turnRecordId}.json`);
-  }
-
-  private refName(turnRecordId: string): string {
-    return `refs/paseo/${this.serverId}/captures/turn-${turnRecordId}`;
+  private refName(
+    record: Pick<TurnDiffRecord, "agentId" | "turnRecordId">,
+    edge: "start" | "end",
+  ): string {
+    return buildPaseoCaptureRefName(
+      this.serverId,
+      turnCaptureId(record.agentId, record.turnRecordId, edge),
+    );
   }
 
   private async listJsonFiles(root: string): Promise<string[]> {

@@ -7045,7 +7045,7 @@ export class Session {
               startedAt: record.startedAt,
               completedAt: record.completedAt,
               outcome: record.outcome,
-              hasFrozenDiff: record.resultPath !== null,
+              hasFrozenDiff: record.startTree !== null && record.endTree !== null,
             })),
             error: null,
             requestId: msg.requestId,

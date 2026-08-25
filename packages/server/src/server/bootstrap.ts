@@ -923,7 +923,6 @@ export async function createPaseoDaemon(
     serverId,
     store: turnDiffStore,
     checkoutDiffManager,
-    workspaceGitService,
     logger,
   });
   const agentManager = new AgentManager({

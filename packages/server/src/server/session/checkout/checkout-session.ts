@@ -38,7 +38,6 @@ import { assertSafeGitRef } from "../../worktree-session.js";
 import { ManualBaselineStore, type ManualBaseline } from "../../turn-diff/baseline-store.js";
 import {
   captureWorktree,
-  getCaptureIndexPath,
   releaseWorktreeCapture,
   resolveWorktreeIdentity,
   type WorktreeCapture,
@@ -615,33 +614,27 @@ export class CheckoutSession {
             error: toCheckoutError(new Error(resolved.error)),
             turnState: resolved.record.outcome,
           };
-        } else if (resolved.kind === "frozen") {
-          snapshot = {
-            cwd,
-            files: resolved.files,
-            error: null,
-            ...(resolved.diffTooLarge ? { diffTooLarge: true } : {}),
-            turnState: resolved.record.outcome,
-          };
         } else {
           const abort = new AbortController();
           liveAbort = abort;
+          const turnState = resolved.kind === "active" ? "active" : resolved.record.outcome;
           const subscription = await this.checkoutDiffManager.subscribe(
             {
               cwd,
               compare: {
-                mode: "uncommitted",
+                mode: "turn",
+                startTreeOid: resolved.startTree,
+                ...(resolved.kind === "terminal" ? { targetTreeOid: resolved.endTree } : {}),
                 ignoreWhitespace: msg.compare.ignoreWhitespace === true,
-                capture: resolved.capture,
               },
               signal: abort.signal,
             },
             (update) => {
               if (isClosed || generation !== refreshGeneration) return;
-              this.emitTurnDiffSnapshot(msg, { ...update, turnState: "active" }, false);
+              this.emitTurnDiffSnapshot(msg, { ...update, turnState }, false);
             },
           );
-          snapshot = { ...subscription.initial, turnState: "active" };
+          snapshot = { ...subscription.initial, turnState };
         }
       } catch (error) {
         snapshot = { cwd, files: [], error: toCheckoutError(error) };
@@ -732,13 +725,9 @@ export class CheckoutSession {
       throw new Error("No baseline has been set for this checkout");
     }
     return {
-      mode: "uncommitted",
+      mode: "checkpoint",
+      startTreeOid: baseline.treeOid,
       ignoreWhitespace: compare.ignoreWhitespace === true,
-      capture: {
-        treeOid: baseline.treeOid,
-        indexPath: getCaptureIndexPath({ paseoHome: this.paseoHome, ...baseline }),
-        worktreeRoot: baseline.worktreeRoot,
-      },
     };
   }
 

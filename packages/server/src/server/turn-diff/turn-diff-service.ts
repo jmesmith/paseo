@@ -1,16 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type pino from "pino";
-import type { ParsedDiffFile } from "@getpaseo/protocol/messages";
-import type { WorkspaceGitService } from "../workspace-git-service.js";
-import {
-  captureWorktree,
-  getCaptureIndexPath,
-  type WorktreeCapture,
-  type WorktreeCapturePhase,
-} from "./capture.js";
-import { TurnDiffStore, type TurnDiffRecord } from "./turn-diff-store.js";
-
-type TurnDiffWorkspace = Pick<WorkspaceGitService, "getCheckoutDiff">;
+import { captureWorktree, releaseWorktreeCapture, type WorktreeCapture } from "./capture.js";
+import { TurnDiffStore, turnCaptureId, type TurnDiffRecord } from "./turn-diff-store.js";
 
 export interface TurnDiffRefreshTarget {
   scheduleRefreshForCwd(cwd: string): void;
@@ -22,21 +13,8 @@ export interface PreparedTurnDiff {
 }
 
 export type ResolvedTurnDiff =
-  | {
-      kind: "active";
-      record: TurnDiffRecord;
-      capture: {
-        treeOid: string;
-        indexPath: string;
-        worktreeRoot: string;
-      };
-    }
-  | {
-      kind: "frozen";
-      record: TurnDiffRecord;
-      files: ParsedDiffFile[];
-      diffTooLarge: boolean;
-    }
+  | { kind: "active"; record: TurnDiffRecord; startTree: string }
+  | { kind: "terminal"; record: TurnDiffRecord; startTree: string; endTree: string }
   | { kind: "unavailable"; record: TurnDiffRecord; error: string };
 
 interface ActiveTurnDiff {
@@ -44,7 +22,6 @@ interface ActiveTurnDiff {
   cwd: string;
   turnRecordId: string;
   providerTurnId: string | null;
-  capture: WorktreeCapture | null;
 }
 
 export interface TurnDiffServiceOptions {
@@ -52,7 +29,6 @@ export interface TurnDiffServiceOptions {
   serverId: string;
   store: TurnDiffStore;
   checkoutDiffManager: TurnDiffRefreshTarget;
-  workspaceGitService: TurnDiffWorkspace;
   logger: pino.Logger;
   idFactory?: () => string;
   now?: () => Date;
@@ -71,7 +47,6 @@ export class TurnDiffService {
   private readonly serverId: string;
   private readonly store: TurnDiffStore;
   private readonly checkoutDiffManager: TurnDiffRefreshTarget;
-  private readonly workspaceGitService: TurnDiffWorkspace;
   private readonly logger: pino.Logger;
   private readonly idFactory: () => string;
   private readonly now: () => Date;
@@ -84,7 +59,6 @@ export class TurnDiffService {
     this.serverId = options.serverId;
     this.store = options.store;
     this.checkoutDiffManager = options.checkoutDiffManager;
-    this.workspaceGitService = options.workspaceGitService;
     this.logger = options.logger.child({ module: "turn-diff-service" });
     this.idFactory = options.idFactory ?? randomUUID;
     this.now = options.now ?? (() => new Date());
@@ -94,57 +68,49 @@ export class TurnDiffService {
   async prepareTurn(agentId: string, cwd: string): Promise<PreparedTurnDiff | null> {
     const turnRecordId = this.idFactory();
     const startedAt = this.now().toISOString();
-    let latestPhase: WorktreeCapturePhase | null = null;
+    const capture = await captureWorktree({
+      cwd,
+      paseoHome: this.paseoHome,
+      serverId: this.serverId,
+      captureId: turnCaptureId(agentId, turnRecordId, "start"),
+      purpose: "start",
+      ...(this.captureTimeoutMs === undefined ? {} : { timeoutMs: this.captureTimeoutMs }),
+    });
     try {
-      const capture = await captureWorktree({
-        cwd,
-        paseoHome: this.paseoHome,
-        serverId: this.serverId,
-        captureId: `turn-${turnRecordId}`,
-        ...(this.captureTimeoutMs === undefined ? {} : { timeoutMs: this.captureTimeoutMs }),
-        onPhase: async (phase) => {
-          latestPhase = phase;
-          await this.store.stageCapture({ turnRecordId, agentId, startedAt, phase });
-        },
-      });
       if (capture.status === "captured") {
-        await this.store.commitCapturedTurn({ turnRecordId, agentId, startedAt, capture });
-        this.activeByAgent.set(agentId, {
-          agentId,
-          cwd,
-          turnRecordId,
-          providerTurnId: null,
-          capture,
-        });
+        await this.store.createCapturedTurn({ turnRecordId, agentId, startedAt, capture });
       } else {
-        const identity = latestPhase ?? { worktreeRoot: cwd, gitCommonDir: cwd };
-        await this.store.commitCaptureFailed({
+        await this.store.createCaptureFailed({
           turnRecordId,
           agentId,
           startedAt,
-          worktreeRoot: identity.worktreeRoot,
-          gitCommonDir: identity.gitCommonDir,
-          refMayExist: latestPhase !== null,
+          worktreeRoot: cwd,
+          gitCommonDir: cwd,
+          reason: capture.reason,
         });
-        this.activeByAgent.set(agentId, {
-          agentId,
-          cwd,
-          turnRecordId,
-          providerTurnId: null,
-          capture: null,
-        });
-        this.logger.warn({ agentId, error: capture.error }, "Turn diff capture failed open");
+        this.logger.warn(
+          { agentId, reason: capture.reason, error: capture.error },
+          "Turn diff capture failed open",
+        );
       }
+      this.activeByAgent.set(agentId, {
+        agentId,
+        cwd,
+        turnRecordId,
+        providerTurnId: null,
+      });
       this.notifyTransition({ agentId, cwd });
       return { agentId, turnRecordId };
     } catch (error) {
+      if (capture.status === "captured") {
+        await releaseWorktreeCapture(capture).catch((cleanupError) => {
+          this.logger.warn(
+            { err: cleanupError, agentId, turnRecordId },
+            "Failed to release unrecorded turn capture",
+          );
+        });
+      }
       this.logger.warn({ err: error, agentId }, "Turn diff preparation failed open");
-      await this.store.discard(turnRecordId).catch((cleanupError) => {
-        this.logger.warn(
-          { err: cleanupError, agentId, turnRecordId },
-          "Failed to clean up turn diff preparation",
-        );
-      });
       return null;
     }
   }
@@ -182,8 +148,7 @@ export class TurnDiffService {
   ): Promise<void> {
     const active = this.takeActive(agentId, providerTurnId);
     if (!active) return Promise.resolve();
-    if (outcome === "canceled") return this.abandonSnapshot(active);
-    return this.freezeSnapshot(active, outcome);
+    return this.captureTerminalTree(active, outcome);
   }
 
   abandonTurn(agentId: string): Promise<void> {
@@ -207,26 +172,29 @@ export class TurnDiffService {
       ? await this.store.get(turnRecordId)
       : await this.store.latestForAgent(agentId);
     if (!record || record.agentId !== agentId) return null;
-    if (record.completedAt === null && record.startTree) {
+    if (!record.startTree) {
       return {
-        kind: "active",
+        kind: "unavailable",
         record,
-        capture: {
-          treeOid: record.startTree,
-          indexPath: getCaptureIndexPath({ paseoHome: this.paseoHome, ...record }),
-          worktreeRoot: record.worktreeRoot,
-        },
+        error: `Turn diff unavailable: ${record.captureFailureReason ?? "start capture failed"}`,
       };
     }
-    const files = await this.store.readFrozenDiff(record.turnRecordId);
-    if (files) {
-      return { kind: "frozen", record, files, diffTooLarge: record.diffTooLarge };
+    if (record.completedAt === null) {
+      return { kind: "active", record, startTree: record.startTree };
     }
-    const error =
-      record.outcome === "captureFailed"
-        ? "Turn diff unavailable because the start capture failed"
-        : "Turn diff is unavailable";
-    return { kind: "unavailable", record, error };
+    if (record.endTree) {
+      return {
+        kind: "terminal",
+        record,
+        startTree: record.startTree,
+        endTree: record.endTree,
+      };
+    }
+    return {
+      kind: "unavailable",
+      record,
+      error: `Turn diff unavailable: ${record.captureFailureReason ?? "end capture missing"}`,
+    };
   }
 
   subscribeTransitions(listener: (transition: TurnDiffTransition) => void): () => void {
@@ -241,54 +209,54 @@ export class TurnDiffService {
     return active;
   }
 
-  private async freezeSnapshot(
+  private async captureTerminalTree(
     active: ActiveTurnDiff,
-    outcome: Exclude<TurnDiffTerminalOutcome, "canceled">,
+    outcome: TurnDiffTerminalOutcome,
   ): Promise<void> {
+    let endCapture: WorktreeCapture | null = null;
     try {
-      if (!active.capture) {
-        await this.store.finishWithoutDiff({
-          turnRecordId: active.turnRecordId,
-          completedAt: this.now().toISOString(),
-          outcome: "captureFailed",
-        });
-        return;
-      }
-      const diff = await this.workspaceGitService.getCheckoutDiff(
-        active.capture.worktreeRoot,
-        {
-          mode: "uncommitted",
-          capture: active.capture,
-          includeStructured: true,
-        },
-        { force: true, reason: "turn-diff-terminal" },
-      );
-      const files: ParsedDiffFile[] = [...(diff.structured ?? [])];
-      files.sort((left, right) => left.path.localeCompare(right.path));
-      await this.store.completeTurn({
-        turnRecordId: active.turnRecordId,
-        completedAt: this.now().toISOString(),
-        outcome,
-        files,
-        diffTooLarge: diff.diffTooLarge === true,
+      const capture = await captureWorktree({
+        cwd: active.cwd,
+        paseoHome: this.paseoHome,
+        serverId: this.serverId,
+        captureId: turnCaptureId(active.agentId, active.turnRecordId, "end"),
+        purpose: "end",
+        ...(this.captureTimeoutMs === undefined ? {} : { timeoutMs: this.captureTimeoutMs }),
       });
-    } catch (error) {
-      this.logger.warn(
-        { err: error, agentId: active.agentId, turnRecordId: active.turnRecordId },
-        "Failed to freeze terminal turn diff",
-      );
-      await this.store
-        .finishWithoutDiff({
+      if (capture.status === "captured") {
+        endCapture = capture;
+        await this.store.finishTurn({
           turnRecordId: active.turnRecordId,
           completedAt: this.now().toISOString(),
           outcome,
-        })
-        .catch((storeError) => {
+          endCapture,
+        });
+      } else {
+        await this.store.finishTurn({
+          turnRecordId: active.turnRecordId,
+          completedAt: this.now().toISOString(),
+          outcome,
+          endCapture: null,
+          captureFailureReason: capture.reason,
+        });
+        this.logger.warn(
+          { agentId: active.agentId, reason: capture.reason, error: capture.error },
+          "Turn diff end capture failed",
+        );
+      }
+    } catch (error) {
+      if (endCapture) {
+        await releaseWorktreeCapture(endCapture).catch((cleanupError) => {
           this.logger.warn(
-            { err: storeError, turnRecordId: active.turnRecordId },
-            "Failed to settle unavailable terminal turn diff",
+            { err: cleanupError, turnRecordId: active.turnRecordId },
+            "Failed to release unrecorded end capture",
           );
         });
+      }
+      this.logger.warn(
+        { err: error, agentId: active.agentId, turnRecordId: active.turnRecordId },
+        "Failed to settle terminal turn diff",
+      );
     } finally {
       this.notifyTransition({ agentId: active.agentId, cwd: active.cwd });
     }
@@ -296,10 +264,9 @@ export class TurnDiffService {
 
   private async abandonSnapshot(active: ActiveTurnDiff): Promise<void> {
     try {
-      await this.store.finishWithoutDiff({
+      await this.store.abandonTurn({
         turnRecordId: active.turnRecordId,
         completedAt: this.now().toISOString(),
-        outcome: "abandoned",
       });
     } catch (error) {
       this.logger.warn(

@@ -835,6 +835,8 @@ export type CheckoutDiffResult =
 export interface CheckoutDiffCompare {
   mode: "uncommitted" | "base";
   baseRef?: string;
+  targetRef?: string;
+  includeUntracked?: boolean;
   ignoreWhitespace?: boolean;
   includeStructured?: boolean;
   capture?: CaptureContext;
@@ -3215,6 +3217,16 @@ async function resolveCheckoutDiffRefs(
   compare: CheckoutDiffCompare,
   context: CheckoutContext | undefined,
 ): Promise<CheckoutDiffRefs | null> {
+  if (compare.targetRef) {
+    if (!compare.baseRef) {
+      throw new Error("A checkout diff targetRef requires baseRef");
+    }
+    return {
+      baseRef: compare.baseRef,
+      targetRef: compare.targetRef,
+      includeUntracked: compare.includeUntracked === true,
+    };
+  }
   if (compare.capture) {
     return {
       baseRef: compare.capture.treeOid,

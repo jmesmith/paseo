@@ -25,6 +25,7 @@ describe("CheckoutSession turn diffs", () => {
   let diffManager: CheckoutDiffManager;
   let turnDiffs: TurnDiffService;
   let emitted: SessionOutboundMessage[];
+  let resolveNextEmission: ((message: SessionOutboundMessage) => void) | null;
 
   beforeEach(async () => {
     root = realpathSync.native(mkdtempSync(join(tmpdir(), "checkout-session-turn-diff-")));
@@ -56,13 +57,17 @@ describe("CheckoutSession turn diffs", () => {
       serverId: "srv_test",
       store,
       checkoutDiffManager: diffManager,
-      workspaceGitService,
       logger: pino({ level: "silent" }),
     });
     emitted = [];
+    resolveNextEmission = null;
     checkout = new CheckoutSession({
       host: {
-        emit: (message) => emitted.push(message),
+        emit: (message) => {
+          emitted.push(message);
+          resolveNextEmission?.(message);
+          resolveNextEmission = null;
+        },
         emitWorkspaceUpdateForCwd: async () => undefined,
         handleWorkspaceGitBranchSnapshot: () => undefined,
         renameCurrentBranch: async (_cwd, branch) => ({
@@ -119,7 +124,7 @@ describe("CheckoutSession turn diffs", () => {
     ]);
   });
 
-  test("resolves the latest active turn then snaps the subscription to its frozen result", async () => {
+  test("resolves the latest active turn then snaps the subscription to its end tree", async () => {
     writeFileSync(join(repo, "untracked-at-start.txt"), "before\n");
     const prepared = await turnDiffs.prepareTurn("agent-1", repo);
     expect(prepared).not.toBeNull();
@@ -160,16 +165,19 @@ describe("CheckoutSession turn diffs", () => {
     ]);
 
     emitted = [];
+    const terminalUpdate = new Promise<SessionOutboundMessage>((resolve) => {
+      resolveNextEmission = resolve;
+    });
     await turnDiffs.finishTurn("agent-1", "provider-turn-1", "completed");
-    await expect.poll(() => emitted.length).toBe(1);
+    await terminalUpdate;
 
-    const frozen = emitted[0];
-    expect(frozen?.type).toBe("checkout_diff_update");
-    if (!frozen || frozen.type !== "checkout_diff_update") {
-      throw new Error("Expected frozen turn diff update");
+    const terminal = emitted[0];
+    expect(terminal?.type).toBe("checkout_diff_update");
+    if (!terminal || terminal.type !== "checkout_diff_update") {
+      throw new Error("Expected terminal turn diff update");
     }
-    expect(frozen.payload.turnState).toBe("completed");
-    expect(frozen.payload.files).toEqual(active.payload.files);
+    expect(terminal.payload.turnState).toBe("completed");
+    expect(terminal.payload.files).toEqual(active.payload.files);
 
     writeFileSync(join(repo, "untracked-at-start.txt"), "changed after terminal\n");
     emitted = [];
