@@ -58,7 +58,7 @@ export function createWorkspaceGitObserverService(deps: {
   ) => Promise<WorkspaceDescriptorPayload>;
   emitWorkspaceUpdateForCwd: (cwd: string) => Promise<void>;
   emitWorkspaceUpdateForWorkspaceId: (workspaceId: string) => Promise<void>;
-  emitStatusUpdate: (cwd: string, snapshot: WorkspaceGitRuntimeSnapshot) => Promise<void>;
+  emitStatusUpdate: (cwd: string, snapshot: WorkspaceGitRuntimeSnapshot) => void;
   onBranchChanged?: (
     workspaceId: string,
     oldBranch: string | null,
@@ -187,7 +187,7 @@ export function createWorkspaceGitObserverService(deps: {
             "Failed to emit workspace update after git branch snapshot",
           );
         });
-        void emitStatusUpdate(normalizedCwd, snapshot);
+        emitStatusUpdate(normalizedCwd, snapshot);
       });
     } catch (error) {
       removeForWorkspaceId(options.workspaceId);

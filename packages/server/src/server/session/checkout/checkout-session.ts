@@ -851,10 +851,12 @@ export class CheckoutSession {
     }
   }
 
-  async emitStatusUpdate(cwd: string, snapshot: WorkspaceGitRuntimeSnapshot): Promise<void> {
+  emitStatusUpdate(cwd: string, snapshot: WorkspaceGitRuntimeSnapshot): void {
     try {
       const requestId = `subscription:${cwd}`;
-      const checkpointBaseline = snapshot.git.isGit ? await this.getCheckpointBaseline(cwd) : null;
+      const checkpointBaseline = snapshot.git.repoRoot
+        ? this.baselineStore.peek(snapshot.git.repoRoot)
+        : null;
       const payload = {
         ...buildCheckoutStatusPayloadFromSnapshot({
           cwd,

@@ -74,6 +74,7 @@ describe("ManualBaselineStore", () => {
     await expect(
       restarted.get({ gitCommonDir: capture.gitCommonDir, worktreeRoot: capture.worktreeRoot }),
     ).resolves.toEqual(record);
+    expect(restarted.peek(capture.worktreeRoot)).toEqual(record);
     expect(git(repo, ["rev-parse", capture.refName])).toBe(capture.treeOid);
   });
 
@@ -147,6 +148,7 @@ describe("ManualBaselineStore", () => {
 
     await expect(store.clear(capture)).resolves.toEqual(record);
     await expect(store.get(capture)).resolves.toBeNull();
+    expect(store.peek(capture.worktreeRoot)).toBeNull();
     expect(git(repo, ["rev-parse", capture.refName])).toBe(capture.treeOid);
 
     await sweep(store);

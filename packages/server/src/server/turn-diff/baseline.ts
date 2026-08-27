@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { readFile, readdir, rm, stat } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { z } from "zod";
 import { runGitCommand } from "../../utils/run-git-command.js";
 import { writeJsonFileAtomic } from "../atomic-file.js";
@@ -35,6 +35,7 @@ export function baselineCaptureId(id: string): string {
 
 export class ManualBaselineStore {
   private readonly mutations = new Map<string, Promise<unknown>>();
+  private readonly baselinesByWorktreeRoot = new Map<string, ManualBaseline>();
 
   constructor(
     private readonly paseoHome: string,
@@ -42,6 +43,7 @@ export class ManualBaselineStore {
   ) {}
 
   async initialize(): Promise<void> {
+    this.baselinesByWorktreeRoot.clear();
     if (!this.serverId) return;
     for (const filePath of await this.listJsonFiles()) {
       const baseline = ManualBaselineSchema.parse(JSON.parse(await readFile(filePath, "utf8")));
@@ -52,17 +54,32 @@ export class ManualBaselineStore {
         await rm(filePath, { force: true });
         continue;
       }
+      this.remember(baseline);
     }
   }
 
   async get(identity: ManualBaselineIdentity): Promise<ManualBaseline | null> {
     try {
       const content = await readFile(this.filePath(identity), "utf8");
-      return ManualBaselineSchema.parse(JSON.parse(content));
+      const baseline = ManualBaselineSchema.parse(JSON.parse(content));
+      this.remember(baseline);
+      return baseline;
     } catch (error) {
-      if (isMissingFile(error)) return null;
+      if (isMissingFile(error)) {
+        this.forget(identity.worktreeRoot);
+        return null;
+      }
       throw error;
     }
+  }
+
+  /**
+   * Returns the baseline already loaded during daemon startup or a completed
+   * mutation. Live git-status callbacks use this synchronous view so snapshots
+   * stay ordered and never perform filesystem or git work while being emitted.
+   */
+  peek(worktreeRoot: string): ManualBaseline | null {
+    return this.baselinesByWorktreeRoot.get(resolve(worktreeRoot)) ?? null;
   }
 
   async replace(baseline: ManualBaseline): Promise<ManualBaseline | null> {
@@ -71,6 +88,7 @@ export class ManualBaselineStore {
     return this.serializeMutation(filePath, async () => {
       const previous = await this.get(parsed);
       await writeJsonFileAtomic(filePath, parsed);
+      this.remember(parsed);
       return previous;
     });
   }
@@ -80,6 +98,7 @@ export class ManualBaselineStore {
     return this.serializeMutation(filePath, async () => {
       const previous = await this.get(identity);
       await rm(filePath, { force: true });
+      this.forget(identity.worktreeRoot);
       return previous;
     });
   }
@@ -95,6 +114,14 @@ export class ManualBaselineStore {
 
   private refNamespace(): string {
     return `refs/paseo/${this.serverId}/baselines/`;
+  }
+
+  private remember(baseline: ManualBaseline): void {
+    this.baselinesByWorktreeRoot.set(resolve(baseline.worktreeRoot), baseline);
+  }
+
+  private forget(worktreeRoot: string): void {
+    this.baselinesByWorktreeRoot.delete(resolve(worktreeRoot));
   }
 
   private async refMatches(
