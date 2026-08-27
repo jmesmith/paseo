@@ -378,7 +378,10 @@ async function holdNextCheckpointClearRequest(page: Page): Promise<{ release: ()
 
 async function openChangesOptionsMenu(page: Page): Promise<void> {
   const panel = page.getByTestId("working-diff-panel").filter({ visible: true });
-  await panel.getByRole("button", { name: "Diff options" }).click();
+  const menuButton = panel.getByRole("button", { name: "Diff options" });
+  if ((await menuButton.getAttribute("aria-expanded")) !== "true") {
+    await menuButton.click();
+  }
 }
 
 async function setChangesBaseline(page: Page): Promise<void> {
@@ -1730,7 +1733,7 @@ test("Changes clears a set-baseline failure when the compare mode changes", asyn
   await expect(page.getByTestId("changes-retry-error")).toHaveCount(0);
 
   await panel.getByTestId("changes-diff-status-trigger").click();
-  await page.getByTestId("changes-diff-mode-base").click();
+  await page.getByTestId("changes-diff-mode-committed").click();
   await expect(page.getByTestId("changes-retry-error")).toHaveCount(0);
 });
 

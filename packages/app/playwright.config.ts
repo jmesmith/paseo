@@ -7,6 +7,11 @@ const baseURL =
 const relayDeploymentSpec = "**/relay-deployment-reconnect.real.spec.ts";
 
 export default defineConfig({
+  build: {
+    // Workspace packages publish ESM from dist. Let Node load that compiled output directly;
+    // transforming it again breaks the protocol validator's generated import graph.
+    external: ["**/packages/*/dist/**"],
+  },
   testDir: "./e2e/browser",
   globalSetup: "./e2e/support/global-setup.ts",
   timeout: 60_000,
