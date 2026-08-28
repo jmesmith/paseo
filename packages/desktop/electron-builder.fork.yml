@@ -35,7 +35,9 @@ mac:
   entitlementsInherit: build/entitlements.mac.inherit.plist
   extendInfo:
     CFBundleDisplayName: Paseo Fork
-    CFBundleName: Paseo Fork
+    # Electron derives its helper executable path from CFBundleName. Keep this
+    # aligned with productName even though the user-facing name uses a space.
+    CFBundleName: Paseo-Fork
   extraResources:
     - from: bin/paseo
       to: bin/paseo

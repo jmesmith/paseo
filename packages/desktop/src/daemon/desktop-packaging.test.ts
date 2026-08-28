@@ -116,6 +116,8 @@ describe("desktop packaging", () => {
     expect(config).toContain("appId: sh.paseo.desktop.turn-diffs");
     expect(config).toContain("productName: Paseo-Fork");
     expect(config).toContain("executableName: Paseo-Fork");
+    expect(config).toContain("CFBundleDisplayName: Paseo Fork");
+    expect(config).toContain("CFBundleName: Paseo-Fork");
     expect(config).toContain("notarize: false");
     expect(config).not.toContain("protocols:");
     expect(config).not.toContain("publish:");

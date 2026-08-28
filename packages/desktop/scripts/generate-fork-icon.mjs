@@ -11,6 +11,9 @@ const packageRoot = path.resolve(import.meta.dirname, "..");
 const assetsDirectory = path.join(packageRoot, "assets");
 const markPath = path.resolve(packageRoot, "../app/assets/images/butterfly-white.svg");
 const paseoGreen = "#20744A";
+const iconInset = 35;
+const iconSize = 700;
+const cornerRadius = 145;
 
 const iconsetFiles = new Map([
   ["icon_16x16.png", 16],
@@ -25,13 +28,16 @@ const iconsetFiles = new Map([
   ["icon_512x512@2x.png", 1024],
 ]);
 
-function addGreenBackground(mark) {
+function addGreenIconShape(mark) {
   const openingTagEnd = mark.indexOf(">");
   if (openingTagEnd === -1) {
     throw new Error(`Invalid SVG: ${markPath}`);
   }
 
-  return `${mark.slice(0, openingTagEnd + 1)}\n<rect width="700" height="700" fill="${paseoGreen}"/>${mark.slice(openingTagEnd + 1)}`;
+  const shapeSize = iconSize - iconInset * 2;
+  const background = `<rect x="${iconInset}" y="${iconInset}" width="${shapeSize}" height="${shapeSize}" rx="${cornerRadius}" fill="${paseoGreen}"/>`;
+
+  return `${mark.slice(0, openingTagEnd + 1)}\n${background}${mark.slice(openingTagEnd + 1)}`;
 }
 
 async function renderPng(svg, outputPath, size) {
@@ -44,7 +50,7 @@ const iconsetDirectory = path.join(temporaryDirectory, "Paseo-Fork.iconset");
 try {
   await mkdir(iconsetDirectory);
   const mark = await readFile(markPath, "utf8");
-  const icon = Buffer.from(addGreenBackground(mark));
+  const icon = Buffer.from(addGreenIconShape(mark));
 
   await Promise.all([
     renderPng(icon, path.join(assetsDirectory, "icon.png"), 512),
