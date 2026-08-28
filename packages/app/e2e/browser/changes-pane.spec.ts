@@ -1321,6 +1321,32 @@ test("canvas diff creates, edits, and deletes an inline review without DOM code 
   await expect(page.locator('[data-testid^="diff-code-row-"]')).toHaveCount(0);
 });
 
+test("Since baseline accepts inline review comments", async ({ page }) => {
+  const workspace = await createWorkspaceWithMountedTabDiff();
+  await useUnwrappedDiffLines(page);
+  await openWorkspaceChanges(page, workspace);
+  await setChangesBaseline(page);
+  const panel = page.getByTestId("working-diff-panel").filter({ visible: true });
+  await expect(panel.getByTestId("changes-diff-status-trigger")).toContainText("Since baseline");
+  await expect(panel.getByText("No changes since baseline", { exact: true })).toBeVisible();
+  await page.keyboard.press("Escape");
+
+  await writeFile(
+    path.join(workspace.repoPath, "src/use-mounted-tab-set.ts"),
+    AFTER.replace(
+      'import { useLayoutEffect, useMemo, useRef, useState } from "react";',
+      'import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";',
+    ),
+  );
+  await expect(panel.getByText("use-mounted-tab-set.ts", { exact: true })).toBeVisible({
+    timeout: 30_000,
+  });
+  await expect(panel.getByTestId("diff-file-0-body")).toBeVisible();
+
+  await startReviewOnFirstChangedLine(page);
+  await saveInlineReview(page, "Keep this baseline change focused");
+});
+
 test("autofocusing an inline review keeps the Changes tab focused", async ({ page }) => {
   const workspace = await createWorkspaceWithMountedTabDiff();
   await useUnwrappedDiffLines(page);
@@ -1782,6 +1808,19 @@ test("Changes selects Latest turn for the active main-pane agent", async ({ page
   await expect(trigger).toContainText("Latest turn");
   await expect(panel.getByText("No turns yet", { exact: true })).toBeVisible();
   await expect(panel.getByTestId("changes-empty-switch-mode")).toBeVisible();
+});
+
+test("Changes keeps Latest turn available after the side panel takes focus", async ({ page }) => {
+  await openAgentChangesSurface(page);
+  await page.getByTestId("workspace-tab-working_diff").filter({ visible: true }).click();
+
+  const panel = page.getByTestId("working-diff-panel").filter({ visible: true });
+  const trigger = panel.getByTestId("changes-diff-status-trigger");
+  await trigger.click();
+  const turnItem = page.getByTestId("changes-diff-mode-turn");
+  await expect(turnItem).toBeEnabled();
+  await turnItem.click();
+  await expect(trigger).toContainText("Latest turn");
 });
 
 test("Changes shows the active Latest turn empty state", async ({ page }) => {

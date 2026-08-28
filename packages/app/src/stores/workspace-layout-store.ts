@@ -28,6 +28,7 @@ import {
   findPaneContainingTab,
   focusPaneInLayout,
   focusTabInLayout,
+  getChangesAgentId,
   getFocusedAgentId,
   getFocusedBrowserId,
   getTreeDepth,
@@ -70,6 +71,7 @@ export {
   FOCUSED_PANE_PLACEMENT,
   findPaneById,
   findPaneContainingTab,
+  getChangesAgentId,
   getFocusedAgentId,
   getFocusedBrowserId,
   getTreeDepth,
@@ -105,6 +107,7 @@ interface WorkspaceLayoutStore {
   pinnedAgentIdsByWorkspace: Record<string, Set<string>>;
   pendingAgentIdsByWorkspace: Record<string, Set<string>>;
   hiddenAgentIdsByWorkspace: Record<string, Set<string>>;
+  lastSelectedAgentIdByWorkspace: Record<string, string>;
   focusRestorationByWorkspace: Record<string, WorkspaceFocusRestorationState>;
   sidePanelPaneIdByWorkspace: Record<string, string | null>;
   openTab: (input: OpenWorkspaceTabInput) => string | null;
@@ -336,6 +339,28 @@ function getWorkspaceLayout(
   return normalizeLayout(state[workspaceKey] ?? createWorkspaceLayoutWithSidePanel());
 }
 
+function rememberFocusedAgent(input: {
+  state: Pick<
+    WorkspaceLayoutStore,
+    "lastSelectedAgentIdByWorkspace" | "sidePanelPaneIdByWorkspace"
+  >;
+  workspaceKey: string;
+  layout: WorkspaceLayout;
+}): Record<string, string> {
+  const sidePanelPaneId = resolveSidePanelPaneId(
+    input.layout,
+    input.state.sidePanelPaneIdByWorkspace[input.workspaceKey],
+  );
+  const agentId = getFocusedAgentId(input.layout, sidePanelPaneId);
+  if (!agentId || input.state.lastSelectedAgentIdByWorkspace[input.workspaceKey] === agentId) {
+    return input.state.lastSelectedAgentIdByWorkspace;
+  }
+  return {
+    ...input.state.lastSelectedAgentIdByWorkspace,
+    [input.workspaceKey]: agentId,
+  };
+}
+
 type SidePanelState = Pick<
   WorkspaceLayoutStore,
   "layoutByWorkspace" | "sidePanelPaneIdByWorkspace"
@@ -483,6 +508,7 @@ export function createWorkspaceLayoutStore(
         pinnedAgentIdsByWorkspace: {},
         pendingAgentIdsByWorkspace: {},
         hiddenAgentIdsByWorkspace: {},
+        lastSelectedAgentIdByWorkspace: {},
         focusRestorationByWorkspace: {},
         sidePanelPaneIdByWorkspace: {},
         openTab: (input) => {
@@ -517,6 +543,13 @@ export function createWorkspaceLayoutStore(
           }
           set((state) => ({
             ...withoutFocusRestoration(state, normalizedWorkspaceKey),
+            lastSelectedAgentIdByWorkspace:
+              normalizedTarget.kind === "agent" && input.intent !== "background"
+                ? {
+                    ...state.lastSelectedAgentIdByWorkspace,
+                    [normalizedWorkspaceKey]: normalizedTarget.agentId,
+                  }
+                : state.lastSelectedAgentIdByWorkspace,
             hiddenAgentIdsByWorkspace:
               normalizedTarget.kind !== "agent"
                 ? state.hiddenAgentIdsByWorkspace
@@ -655,6 +688,11 @@ export function createWorkspaceLayoutStore(
 
             return {
               ...withoutFocusRestoration(state, normalizedWorkspaceKey),
+              lastSelectedAgentIdByWorkspace: rememberFocusedAgent({
+                state,
+                workspaceKey: normalizedWorkspaceKey,
+                layout: nextLayout,
+              }),
               layoutByWorkspace: {
                 ...state.layoutByWorkspace,
                 [normalizedWorkspaceKey]: nextLayout,
@@ -680,6 +718,11 @@ export function createWorkspaceLayoutStore(
 
             return {
               ...withoutFocusRestoration(state, normalizedWorkspaceKey),
+              lastSelectedAgentIdByWorkspace: rememberFocusedAgent({
+                state,
+                workspaceKey: normalizedWorkspaceKey,
+                layout: nextLayout,
+              }),
               layoutByWorkspace: {
                 ...state.layoutByWorkspace,
                 [normalizedWorkspaceKey]: nextLayout,
@@ -757,6 +800,11 @@ export function createWorkspaceLayoutStore(
             ...(result.layout.focusedPaneId !== null
               ? (withoutFocusRestoration(state, normalizedWorkspaceKey) ?? {})
               : {}),
+            lastSelectedAgentIdByWorkspace: rememberFocusedAgent({
+              state,
+              workspaceKey: normalizedWorkspaceKey,
+              layout: result.layout,
+            }),
             hiddenAgentIdsByWorkspace: removeAgentIdFromWorkspaceSet(
               state.hiddenAgentIdsByWorkspace,
               normalizedWorkspaceKey,
@@ -935,6 +983,11 @@ export function createWorkspaceLayoutStore(
 
             return {
               ...withoutFocusRestoration(state, normalizedWorkspaceKey),
+              lastSelectedAgentIdByWorkspace: rememberFocusedAgent({
+                state,
+                workspaceKey: normalizedWorkspaceKey,
+                layout: nextLayout,
+              }),
               layoutByWorkspace: {
                 ...state.layoutByWorkspace,
                 [normalizedWorkspaceKey]: nextLayout,
@@ -967,6 +1020,11 @@ export function createWorkspaceLayoutStore(
 
             return {
               ...withoutFocusRestoration(state, normalizedWorkspaceKey),
+              lastSelectedAgentIdByWorkspace: rememberFocusedAgent({
+                state,
+                workspaceKey: normalizedWorkspaceKey,
+                layout: nextLayout,
+              }),
               layoutByWorkspace: {
                 ...state.layoutByWorkspace,
                 [normalizedWorkspaceKey]: nextLayout,
@@ -992,6 +1050,11 @@ export function createWorkspaceLayoutStore(
 
             return {
               ...withoutFocusRestoration(state, normalizedWorkspaceKey),
+              lastSelectedAgentIdByWorkspace: rememberFocusedAgent({
+                state,
+                workspaceKey: normalizedWorkspaceKey,
+                layout: nextLayout,
+              }),
               layoutByWorkspace: {
                 ...state.layoutByWorkspace,
                 [normalizedWorkspaceKey]: nextLayout,
@@ -1269,6 +1332,7 @@ export function createWorkspaceLayoutStore(
               normalizedWorkspaceKey in state.pinnedAgentIdsByWorkspace ||
               normalizedWorkspaceKey in state.pendingAgentIdsByWorkspace ||
               normalizedWorkspaceKey in state.hiddenAgentIdsByWorkspace ||
+              normalizedWorkspaceKey in state.lastSelectedAgentIdByWorkspace ||
               normalizedWorkspaceKey in state.focusRestorationByWorkspace ||
               normalizedWorkspaceKey in state.sidePanelPaneIdByWorkspace;
             if (!hasAny) {
@@ -1284,6 +1348,10 @@ export function createWorkspaceLayoutStore(
               state.pendingAgentIdsByWorkspace;
             const { [normalizedWorkspaceKey]: _hidden, ...hiddenAgentIdsByWorkspace } =
               state.hiddenAgentIdsByWorkspace;
+            const {
+              [normalizedWorkspaceKey]: _lastSelectedAgent,
+              ...lastSelectedAgentIdByWorkspace
+            } = state.lastSelectedAgentIdByWorkspace;
             const { [normalizedWorkspaceKey]: _restoration, ...focusRestorationByWorkspace } =
               state.focusRestorationByWorkspace;
             const { [normalizedWorkspaceKey]: _sidePanelPane, ...sidePanelPaneIdByWorkspace } =
@@ -1294,6 +1362,7 @@ export function createWorkspaceLayoutStore(
               pinnedAgentIdsByWorkspace,
               pendingAgentIdsByWorkspace,
               hiddenAgentIdsByWorkspace,
+              lastSelectedAgentIdByWorkspace,
               focusRestorationByWorkspace,
               sidePanelPaneIdByWorkspace,
             };

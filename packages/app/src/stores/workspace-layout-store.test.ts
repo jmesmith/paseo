@@ -29,6 +29,7 @@ import {
   findPaneById,
   findPaneContainingTab,
   FOCUSED_PANE_PLACEMENT,
+  getChangesAgentId,
   getFocusedAgentId,
   getFocusedBrowserId,
   getTreeDepth,
@@ -287,6 +288,80 @@ describe("workspace-layout-store helpers", () => {
     };
 
     expect(getFocusedAgentId({ root, focusedPaneId: "explorer" }, "explorer")).toBeNull();
+  });
+
+  it("uses the only visible agent when Changes has focus", () => {
+    const root: SplitNode = {
+      kind: "group",
+      group: {
+        id: "group-root",
+        direction: "horizontal",
+        sizes: [0.7, 0.3],
+        children: [
+          createPane({
+            id: "main",
+            tabIds: ["agent-a"],
+            targetsByTabId: { "agent-a": { kind: "agent", agentId: "agent-a" } },
+          }),
+          createPane({
+            id: "explorer",
+            tabIds: ["changes"],
+            targetsByTabId: { changes: { kind: "working_diff" } },
+          }),
+        ],
+      },
+    };
+
+    expect(getChangesAgentId({ root, focusedPaneId: "explorer" }, "explorer", null)).toBe(
+      "agent-a",
+    );
+  });
+
+  it("uses the most recently selected visible agent when Changes has focus", () => {
+    const root: SplitNode = {
+      kind: "group",
+      group: {
+        id: "group-root",
+        direction: "horizontal",
+        sizes: [0.35, 0.35, 0.3],
+        children: [
+          createPane({
+            id: "left",
+            tabIds: ["agent-a"],
+            targetsByTabId: { "agent-a": { kind: "agent", agentId: "agent-a" } },
+          }),
+          createPane({
+            id: "right",
+            tabIds: ["agent-b"],
+            targetsByTabId: { "agent-b": { kind: "agent", agentId: "agent-b" } },
+          }),
+          createPane({
+            id: "explorer",
+            tabIds: ["changes"],
+            targetsByTabId: { changes: { kind: "working_diff" } },
+          }),
+        ],
+      },
+    };
+
+    expect(getChangesAgentId({ root, focusedPaneId: "explorer" }, "explorer", "agent-b")).toBe(
+      "agent-b",
+    );
+    expect(getChangesAgentId({ root, focusedPaneId: "explorer" }, "explorer", null)).toBeNull();
+  });
+
+  it("does not reuse a recent agent whose tab is no longer visible", () => {
+    const root = createPane({
+      id: "main",
+      tabIds: ["browser-a", "agent-a"],
+      focusedTabId: "browser-a",
+      targetsByTabId: {
+        "browser-a": { kind: "browser", browserId: "browser-a" },
+        "agent-a": { kind: "agent", agentId: "agent-a" },
+      },
+    });
+
+    expect(getChangesAgentId({ root, focusedPaneId: "main" }, "explorer", "agent-a")).toBeNull();
   });
 
   it("does not use a sole background agent when a browser tab is focused", () => {
@@ -874,6 +949,7 @@ describe("workspace-layout-store actions", () => {
       splitSizesByWorkspace: {},
       pinnedAgentIdsByWorkspace: {},
       hiddenAgentIdsByWorkspace: {},
+      lastSelectedAgentIdByWorkspace: {},
       focusRestorationByWorkspace: {},
       sidePanelPaneIdByWorkspace: {},
     });
@@ -2064,6 +2140,29 @@ describe("workspace-layout-store actions", () => {
     expect(splitPaneId).toBe("pane_bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb");
     expect(layout.focusedPaneId).toBe(splitPaneId);
     expect(findPaneById(layout.root, splitPaneId)?.focusedTabId).toBe(terminalTabId);
+  });
+
+  it("remembers the selected agent after focus moves to Changes", () => {
+    const workspaceKey = createWorkspaceKey();
+    const store = workspaceLayoutStore.getState();
+
+    store.openTab({
+      workspaceKey,
+      target: { kind: "agent", agentId: "agent-a" },
+      intent: "reveal",
+    });
+    const sidePanelPaneId = store.showSidePanel(workspaceKey)!;
+    store.openTab({
+      workspaceKey,
+      target: { kind: "working_diff" },
+      intent: "reveal",
+    });
+
+    const state = workspaceLayoutStore.getState();
+    expect(state.lastSelectedAgentIdByWorkspace[workspaceKey]).toBe("agent-a");
+    expect(
+      getChangesAgentId(state.layoutByWorkspace[workspaceKey], sidePanelPaneId, "agent-a"),
+    ).toBe("agent-a");
   });
 
   it("focusTab reveals a hidden pane and focuses its requested tab without changing sizes", () => {

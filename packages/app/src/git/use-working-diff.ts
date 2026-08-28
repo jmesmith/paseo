@@ -14,9 +14,8 @@ import {
 import {
   deriveGitCompareSelection,
   buildCheckoutDiffCompare,
-  isGitCompareMode,
   resolveChangesCompareSelection,
-  type ChangesCompareMode,
+  type ChangesCompareSelection,
 } from "@/git/compare-mode";
 import { type CheckoutDiffCompare, useCheckoutDiffQuery } from "@/git/use-diff-query";
 import { useCheckoutStatusQuery, type CheckoutStatusPayload } from "@/git/use-status-query";
@@ -55,11 +54,28 @@ function readCheckoutGitFacts(
   };
 }
 
-// Capture modes have no review drafts; an inert key keeps the controller
-// mounted without adopting a git compare's draft.
+function resolveReviewCaptureId(input: {
+  selection: ChangesCompareSelection;
+  captureBaseTreeOid: string | undefined;
+  checkpointTreeOid: string | undefined;
+}): string | undefined {
+  if (input.selection.kind === "checkpoint") {
+    return input.checkpointTreeOid;
+  }
+  if (input.selection.kind === "turn") {
+    return [
+      `agent=${input.selection.agentId}`,
+      `turn=${input.selection.turnId ?? "latest"}`,
+      `tree=${input.captureBaseTreeOid ?? "pending"}`,
+    ].join(":");
+  }
+  return undefined;
+}
+
 function resolveReviewDraftKey(input: {
-  gitCompare: boolean;
-  compareMode: ChangesCompareMode;
+  compareSelection: ChangesCompareSelection;
+  captureBaseTreeOid: string | undefined;
+  checkpointTreeOid: string | undefined;
   selectionScopeKey: string;
   serverId: string;
   workspaceId: string | null | undefined;
@@ -67,15 +83,19 @@ function resolveReviewDraftKey(input: {
   baseRef: string | undefined;
   ignoreWhitespace: boolean;
 }): string {
-  if (!input.gitCompare || !isGitCompareMode(input.compareMode)) {
-    return `${input.selectionScopeKey}:inactive-review`;
-  }
+  const mode = input.compareSelection.kind;
+  const captureId = resolveReviewCaptureId({
+    selection: input.compareSelection,
+    captureBaseTreeOid: input.captureBaseTreeOid,
+    checkpointTreeOid: input.checkpointTreeOid,
+  });
   return buildReviewDraftKey({
     serverId: input.serverId,
     workspaceId: input.workspaceId,
     cwd: input.cwd,
-    mode: input.compareMode,
+    mode,
     baseRef: input.baseRef,
+    captureId,
     ignoreWhitespace: input.ignoreWhitespace,
   });
 }
@@ -178,7 +198,6 @@ export function useWorkingDiff({
     });
   }, [cwd, focusedAgentId, selectionScopeKey, serverId, setDiffModeOverride]);
 
-  const gitCompare = isGitCompareMode(compareMode);
   const diffCompare = useMemo<CheckoutDiffCompare>(
     () =>
       buildCheckoutDiffCompare({
@@ -193,6 +212,7 @@ export function useWorkingDiff({
     files,
     payloadError: diffPayloadError,
     diffTooLarge,
+    baseTreeOid: captureBaseTreeOid,
     turnState,
     isLoading: isDiffLoading,
   } = useCheckoutDiffQuery({
@@ -205,8 +225,9 @@ export function useWorkingDiff({
   const reviewDraftKey = useMemo(
     () =>
       resolveReviewDraftKey({
-        gitCompare,
-        compareMode,
+        compareSelection,
+        captureBaseTreeOid,
+        checkpointTreeOid: status?.checkpointBaseline?.treeOid,
         selectionScopeKey,
         serverId,
         workspaceId,
@@ -216,21 +237,22 @@ export function useWorkingDiff({
       }),
     [
       baseRef,
-      compareMode,
+      captureBaseTreeOid,
+      compareSelection,
       cwd,
-      gitCompare,
       ignoreWhitespace,
       selectionScopeKey,
       serverId,
+      status?.checkpointBaseline?.treeOid,
       workspaceId,
     ],
   );
   const reviewActions = useInlineReviewController({ reviewDraftKey });
   const reviewAttachment = useReviewAttachmentSnapshot({
     key: reviewDraftKey,
-    diffFiles: gitCompare ? files : [],
+    diffFiles: files,
     cwd,
-    mode: gitCompare ? compareMode : "uncommitted",
+    mode: compareMode,
     baseRef,
   });
 

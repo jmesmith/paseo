@@ -1141,7 +1141,10 @@ export const ReviewAttachmentSchema = z.object({
   type: z.literal("review"),
   mimeType: z.literal("application/paseo-review"),
   cwd: z.string(),
+  // COMPAT(reviewCompareMode): added in v0.5.1, remove the legacy mode field after
+  // 2027-02-27 once the daemon floor accepts capture comparison names.
   mode: z.enum(["uncommitted", "base"]),
+  compareMode: z.string().optional(),
   baseRef: z.string().nullable().optional(),
   comments: z.array(ReviewAttachmentCommentSchema),
 });

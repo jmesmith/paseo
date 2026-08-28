@@ -1177,6 +1177,33 @@ export function getFocusedAgentId(
   return focusedTab?.target.kind === "agent" ? focusedTab.target.agentId : null;
 }
 
+export function getChangesAgentId(
+  layout: WorkspaceLayout | null | undefined,
+  sidePanelPaneId: string | null,
+  recentAgentId: string | null,
+): string | null {
+  const focusedAgentId = getFocusedAgentId(layout, sidePanelPaneId);
+  if (focusedAgentId || !layout) {
+    return focusedAgentId;
+  }
+
+  const tabsById = new Map(collectAllTabs(layout.root).map((tab) => [tab.tabId, tab]));
+  const visibleAgentIds = new Set(
+    collectAllPanes(layout.root).flatMap((pane) => {
+      if (pane.id === sidePanelPaneId || !pane.focusedTabId) {
+        return [];
+      }
+      const tab = tabsById.get(pane.focusedTabId);
+      return tab?.target.kind === "agent" ? [tab.target.agentId] : [];
+    }),
+  );
+
+  if (recentAgentId && visibleAgentIds.has(recentAgentId)) {
+    return recentAgentId;
+  }
+  return visibleAgentIds.size === 1 ? ([...visibleAgentIds][0] ?? null) : null;
+}
+
 export function createDefaultLayout(): WorkspaceLayout {
   return {
     root: createPaneNode({ id: DEFAULT_PANE_ID, tabs: [createNewWorkspaceTab()] }),

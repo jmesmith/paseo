@@ -3,7 +3,7 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 import type { ComposerAttachment } from "@/attachments/types";
-import type { ChangesCompareSelection } from "@/git/compare-mode";
+import { isGitCompareMode, type ChangesCompareSelection } from "@/git/compare-mode";
 import type { ParsedDiffFile } from "@/git/use-diff-query";
 import {
   addCommentToState,
@@ -51,6 +51,7 @@ export interface BuildReviewDraftKeyInput {
   cwd: string;
   mode: ReviewDraftMode;
   baseRef?: string | null;
+  captureId?: string | null;
   ignoreWhitespace: boolean;
 }
 
@@ -125,9 +126,11 @@ function buildReviewDraftScopeParts(input: BuildReviewDraftScopeKeyInput): strin
 export function buildReviewDraftKey(input: BuildReviewDraftKeyInput): string {
   const [prefix, serverPart, workspacePart, basePart, whitespacePart] =
     buildReviewDraftScopeParts(input);
-  return [prefix, serverPart, workspacePart, `mode=${input.mode}`, basePart, whitespacePart].join(
-    ":",
-  );
+  const parts = [prefix, serverPart, workspacePart, `mode=${input.mode}`, basePart, whitespacePart];
+  if (!isGitCompareMode(input.mode)) {
+    parts.push(`capture=${encodeKeyPart(input.captureId ?? "pending")}`);
+  }
+  return parts.join(":");
 }
 
 export function buildCompareSelectionScopeKey(input: BuildCompareSelectionScopeKeyInput): string {
@@ -285,7 +288,10 @@ export function buildReviewAttachmentSnapshot(
     type: "review",
     mimeType: "application/paseo-review",
     cwd: input.cwd,
-    mode: input.mode,
+    // COMPAT(reviewCompareMode): old daemons require the original two-value mode.
+    // Capture reviews only run against daemons that advertise capture comparisons.
+    mode: input.mode === "base" ? "base" : "uncommitted",
+    ...(!isGitCompareMode(input.mode) ? { compareMode: input.mode } : {}),
     baseRef: normalizeBaseRef(input.baseRef) || null,
     comments,
   };

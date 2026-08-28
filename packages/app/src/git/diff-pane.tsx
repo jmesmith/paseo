@@ -77,7 +77,7 @@ import {
 } from "@/components/ui/pane-content-toolbar";
 import {
   FOCUSED_PANE_PLACEMENT,
-  getFocusedAgentId,
+  getChangesAgentId,
   selectSidePanelPaneId,
   useWorkspaceLayoutStore,
 } from "@/stores/workspace-layout-store";
@@ -1454,7 +1454,7 @@ function useDiffTabNavigation({
   };
 }
 
-function useFocusedChangesAgentId(
+function useChangesAgentId(
   serverId: string,
   workspaceId: string | null | undefined,
 ): string | null {
@@ -1468,9 +1468,12 @@ function useFocusedChangesAgentId(
   const sidePanelPaneId = useWorkspaceLayoutStore((layoutState) =>
     workspaceKey ? selectSidePanelPaneId(layoutState, workspaceKey) : null,
   );
+  const lastSelectedAgentId = useWorkspaceLayoutStore((layoutState) =>
+    workspaceKey ? (layoutState.lastSelectedAgentIdByWorkspace[workspaceKey] ?? null) : null,
+  );
   return useMemo(
-    () => getFocusedAgentId(workspaceLayout, sidePanelPaneId),
-    [sidePanelPaneId, workspaceLayout],
+    () => getChangesAgentId(workspaceLayout, sidePanelPaneId, lastSelectedAgentId),
+    [lastSelectedAgentId, sidePanelPaneId, workspaceLayout],
   );
 }
 
@@ -1492,7 +1495,7 @@ export function ChangesSurface({
   const { t } = useTranslation();
   const isMobile = useIsCompactFormFactor();
   const canUseSplitLayout = canUseSplitDiffLayout(isMobile);
-  const focusedAgentId = useFocusedChangesAgentId(serverId, workspaceId);
+  const changesAgentId = useChangesAgentId(serverId, workspaceId);
   const { instanceState, updateState } = resolveChangesSurfaceState(changesState, onStateChange);
   const wrapLines = instanceState.wrapLines;
   const desktopTreeVisible = instanceState.treeVisible;
@@ -1600,7 +1603,7 @@ export function ChangesSurface({
     enabled: enabled !== false,
     queryScope: String(queryScope),
     modeScope,
-    focusedAgentId,
+    focusedAgentId: changesAgentId,
   });
   const gitCompare = isGitCompareMode(diffMode);
   const hasCheckpointBaseline = Boolean(status?.checkpointBaseline);
@@ -1609,7 +1612,7 @@ export function ChangesSurface({
     workspaceId: workspaceId ?? undefined,
     cwd,
     attachment: reviewAttachment,
-    enabled: !changesTabOpen && gitCompare,
+    enabled: !changesTabOpen,
   });
   const {
     isSettingCheckpoint,
@@ -1758,7 +1761,7 @@ export function ChangesSurface({
   const workingMode = useMemo(
     () => ({
       kind: "working" as const,
-      reviewActions: gitCompare ? reviewActions : undefined,
+      reviewActions,
       onFilePress: onChangesFilePress,
       focusPath: documentFocusRequest?.path,
       focusRequestId: documentFocusRequest?.revision,
@@ -1789,7 +1792,6 @@ export function ChangesSurface({
       handleRevealPath,
       fileManagerTarget,
       fsEntryDuplicateEnabled,
-      gitCompare,
       onRevertPath,
     ],
   );
@@ -1931,7 +1933,7 @@ export function ChangesSurface({
           checkpointsEnabled={checkpointsEnabled}
           hasCheckpointBaseline={hasCheckpointBaseline}
           turnDiffsEnabled={turnDiffsEnabled}
-          hasFocusedAgent={focusedAgentId !== null}
+          hasFocusedAgent={changesAgentId !== null}
           gitActions={gitActions}
           hasFiles={hasChanges}
           hideWhitespace={instanceState.hideWhitespace}

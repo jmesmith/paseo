@@ -3,11 +3,11 @@ import {
   deriveGitCompareSelection,
   isGitCompareSelection,
   type ChangesCompareSelection,
-  type GitCompareMode,
+  type ChangesCompareMode,
   type GitCompareSelection,
 } from "@/git/compare-mode";
 
-export type ReviewDraftMode = GitCompareMode;
+export type ReviewDraftMode = ChangesCompareMode;
 export type ReviewDraftSide = "old" | "new";
 
 export interface ReviewDraftComment {

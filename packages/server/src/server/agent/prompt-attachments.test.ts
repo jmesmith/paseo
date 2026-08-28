@@ -124,6 +124,19 @@ describe("prompt attachments", () => {
     );
   });
 
+  it("labels comments from a latest-turn comparison", () => {
+    expect(
+      renderPromptAttachmentAsText({
+        type: "review",
+        mimeType: "application/paseo-review",
+        cwd: "/tmp/repo",
+        mode: "uncommitted",
+        compareMode: "turn",
+        comments: [],
+      }),
+    ).toBe("Paseo review attachment (latest turn)\nCWD: /tmp/repo");
+  });
+
   it("renders github_issue attachments as readable text", () => {
     expect(
       renderPromptAttachmentAsText({

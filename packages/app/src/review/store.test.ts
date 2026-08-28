@@ -152,6 +152,31 @@ describe("buildReviewDraftKey", () => {
       }),
     ).toBe("compare-selection:server=local:cwd=%2Frepo:surface=right-sidebar");
   });
+
+  it("isolates capture drafts by snapshot", () => {
+    const checkpoint = buildReviewDraftKey({
+      serverId: "local",
+      workspaceId: "workspace-1",
+      cwd: "/repo",
+      mode: "checkpoint",
+      captureId: "tree-a",
+      ignoreWhitespace: false,
+    });
+
+    expect(checkpoint).toBe(
+      "review:server=local:workspace=workspace-1:mode=checkpoint:base=:ignoreWhitespace=false:capture=tree-a",
+    );
+    expect(
+      buildReviewDraftKey({
+        serverId: "local",
+        workspaceId: "workspace-1",
+        cwd: "/repo",
+        mode: "checkpoint",
+        captureId: "tree-b",
+        ignoreWhitespace: false,
+      }),
+    ).not.toBe(checkpoint);
+  });
 });
 
 describe("normalizePersistedState", () => {
@@ -648,6 +673,21 @@ describe("buildReviewAttachmentSnapshot", () => {
           },
         ],
       },
+    });
+  });
+
+  it("labels latest-turn reviews while retaining the legacy wire mode", () => {
+    const snapshot = buildReviewAttachmentSnapshot({
+      reviewDraftKey: "review:turn",
+      cwd: "/repo",
+      mode: "turn",
+      comments: [makeComment()],
+      diffFiles: [makeFile()],
+    });
+
+    expect(snapshot?.attachment).toMatchObject({
+      mode: "uncommitted",
+      compareMode: "turn",
     });
   });
 });
