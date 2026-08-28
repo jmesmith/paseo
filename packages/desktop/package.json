@@ -16,7 +16,9 @@
   "main": "dist/main.js",
   "scripts": {
     "build": "npm --prefix ../.. run build:server:clean && npm run build:main && electron-builder --config electron-builder.yml",
+    "build:fork": "npm --prefix ../.. run build:server:clean && npm run build:main && electron-builder --config electron-builder.fork.yml",
     "build:main": "tsc -p tsconfig.json",
+    "generate:fork-icon": "node scripts/generate-fork-icon.mjs",
     "capture-harness": "./capture-harness/run.sh",
     "dev": "./scripts/dev.sh",
     "dev:win": "powershell ./scripts/dev.ps1",

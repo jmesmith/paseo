@@ -110,6 +110,17 @@ describe("desktop packaging", () => {
     expect(config).toContain("- paseo");
   });
 
+  it("isolates fork builds from the installed Paseo app", () => {
+    const config = readFileSync(join(packageRoot, "electron-builder.fork.yml"), "utf8");
+
+    expect(config).toContain("appId: sh.paseo.desktop.turn-diffs");
+    expect(config).toContain("productName: Paseo-Fork");
+    expect(config).toContain("executableName: Paseo-Fork");
+    expect(config).toContain("notarize: false");
+    expect(config).not.toContain("protocols:");
+    expect(config).not.toContain("publish:");
+  });
+
   // electron-builder packs production dependencies declared in package.json into
   // app.asar. Runtime code in runtime-paths.ts and bin/paseo dynamically resolves
   // these workspace packages by string, so static analysis (TypeScript, Knip) cannot

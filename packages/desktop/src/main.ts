@@ -101,8 +101,11 @@ import { AgentNavigationInbox, parseAgentDeepLinkFromArgv } from "./agent-naviga
 const DEV_SERVER_URL = process.env.EXPO_DEV_URL ?? "http://localhost:8081";
 const APP_SCHEME = "paseo";
 const PASEO_DEBUG = process.env.PASEO_DEBUG === "1";
+const IS_FORK_BUILD =
+  process.env.PASEO_FORK_BUILD === "1" || path.basename(process.execPath) === "Paseo-Fork";
 const DISABLE_SINGLE_INSTANCE_LOCK = process.env.PASEO_DISABLE_SINGLE_INSTANCE_LOCK === "1";
-const APP_NAME = process.env.PASEO_TEST_APP_NAME?.trim() || "Paseo";
+const APP_NAME =
+  process.env.PASEO_TEST_APP_NAME?.trim() || (IS_FORK_BUILD ? "Paseo Fork" : "Paseo");
 const UPDATE_QUIT_DEADLINE_MS = 5_000;
 const pendingBrowserWindowOpenRequests = new PendingBrowserWindowOpenRequests();
 const agentNavigationInbox = new AgentNavigationInbox();
@@ -117,6 +120,10 @@ const bootstrapComplete = new Promise<void>((resolve) => {
 let bootstrapIsComplete = false;
 
 app.setName(APP_NAME);
+
+if (IS_FORK_BUILD && !process.env.PASEO_HOME) {
+  process.env.PASEO_HOME = path.join(app.getPath("home"), ".paseo-turn-diffs");
+}
 
 interface AttachedBrowserInput {
   browserId: string;
@@ -276,7 +283,9 @@ function installBrowserWindowOpenHandler(input: {
 // In dev mode, detect git worktrees and isolate each instance so multiple
 // Electron windows can run side-by-side (separate userData = separate lock).
 let devWorktreeName: string | null = null;
-const forcedUserDataDir = process.env.PASEO_ELECTRON_USER_DATA_DIR?.trim();
+const forcedUserDataDir =
+  process.env.PASEO_ELECTRON_USER_DATA_DIR?.trim() ||
+  (IS_FORK_BUILD ? path.join(app.getPath("appData"), "Paseo-Fork") : null);
 if (forcedUserDataDir) {
   app.setPath("userData", forcedUserDataDir);
   log.info("[dev-user-data] forced userData dir:", forcedUserDataDir);
