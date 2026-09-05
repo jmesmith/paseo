@@ -409,6 +409,56 @@ describe("runGitCommand", () => {
     ]);
   });
 
+  it("removes an aborted command from the scheduler before it starts", async () => {
+    const { getGitCommandMetrics, runGitCommand, startGitCommandMetrics, stopGitCommandMetrics } =
+      await loadRunGitCommand(1);
+    enqueueSpawnBehaviors({ delayMs: 100, stdoutData: "active" });
+    startGitCommandMetrics();
+
+    const active = runGitCommand(["status"], { cwd: process.cwd() });
+    await vi.waitFor(() => expect(fakeSpawnController.processes).toHaveLength(1));
+    const abortController = new AbortController();
+    const queued = runGitCommand(["rev-parse", "queued"], {
+      cwd: process.cwd(),
+      signal: abortController.signal,
+    });
+    abortController.abort(new Error("queued capture expired"));
+
+    await expect(queued).rejects.toThrow("queued capture expired");
+    expect(fakeSpawnController.processes).toHaveLength(1);
+    expect(getGitCommandMetrics()).toMatchObject({
+      submitted: 2,
+      started: 2,
+      completed: 1,
+      active: 1,
+      pending: 0,
+      failed: 1,
+    });
+    await active;
+    expect(stopGitCommandMetrics()).toMatchObject({
+      submitted: 2,
+      started: 2,
+      completed: 2,
+      active: 0,
+      pending: 0,
+      failed: 1,
+    });
+  });
+
+  it("binds queue provenance to a Git command runner", async () => {
+    const { createRunGitCommand, snapshotGitCommandRuntimeMetrics } = await loadRunGitCommand(1);
+    enqueueSpawnBehaviors({ stdoutData: "ok" });
+
+    const runWorkspaceRefreshGitCommand = createRunGitCommand("workspace-refresh:watch");
+    await runWorkspaceRefreshGitCommand(["status"], { cwd: process.cwd() });
+
+    expect(snapshotGitCommandRuntimeMetrics()).toMatchObject({
+      provenanceTop: [["workspace-refresh:watch", 1]],
+      pendingProvenanceTop: [],
+      activeProvenanceTop: [],
+    });
+  });
+
   it("resolves truncated stdout, caps output, and kills the child process", async () => {
     const { runGitCommand } = await loadRunGitCommand(1);
 

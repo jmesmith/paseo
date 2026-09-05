@@ -1,4 +1,5 @@
 import type pino from "pino";
+import { randomUUID } from "node:crypto";
 import { isAbsolute } from "node:path";
 import { getErrorMessage } from "@getpaseo/protocol/error-utils";
 import { getForgeDefinitionOrNeutral } from "@getpaseo/protocol/forge-manifest";
@@ -7,6 +8,8 @@ import type {
   BranchSuggestionsRequest,
   CheckoutCommitsListRequest,
   CheckoutCommitFileDiffRequest,
+  CheckoutCheckpointClearRequest,
+  CheckoutCheckpointCreateRequest,
   CheckoutRefreshRequest,
   CheckoutRenameBranchRequest,
   CheckoutStatusRequest,
@@ -17,11 +20,12 @@ import type {
   ValidateBranchRequest,
 } from "../../messages.js";
 import type {
+  CheckoutDiffCompareInput,
   CheckoutDiffSnapshotPayload,
   CheckoutDiffSubscription,
   CheckoutDiffSubscriptionRequest,
 } from "../../checkout-diff-manager.js";
-import { toCheckoutError } from "../../checkout-git-utils.js";
+import { READ_ONLY_GIT_ENV, toCheckoutError } from "../../checkout-git-utils.js";
 import {
   buildCheckoutPrStatusPayloadFromSnapshot,
   buildCheckoutStatusPayloadFromSnapshot,
@@ -32,6 +36,17 @@ import type {
   WorkspaceGitSnapshotOptions,
 } from "../../workspace-git-service.js";
 import { assertSafeGitRef } from "../../worktree-session.js";
+import {
+  baselineCaptureId,
+  ManualBaselineStore,
+  type ManualBaseline,
+} from "../../turn-diff/baseline.js";
+import {
+  captureWorktree,
+  releaseWorktreeCapture,
+  resolveWorktreeIdentity,
+  type WorktreeCapture,
+} from "../../turn-diff/capture.js";
 import type { GitMutationService } from "../git-mutation/git-mutation-service.js";
 import type {
   ForgeAuthState,
@@ -55,6 +70,7 @@ import {
 import { runGitCommand } from "../../../utils/run-git-command.js";
 import { expandTilde } from "../../../utils/path.js";
 import type { GitMetadataGenerator } from "./git-metadata-generator.js";
+import type { TurnDiffService } from "../../turn-diff/lifecycle.js";
 
 /**
  * The collaborators a checkout command reaches that are NOT part of the checkout
@@ -122,10 +138,21 @@ export interface CheckoutSessionOptions {
   github: ForgeService;
   checkoutDiffManager: CheckoutDiffSubscriber;
   gitMetadataGenerator: GitMetadataGenerator;
+  baselineStore: ManualBaselineStore;
+  turnDiffs: Pick<TurnDiffService, "resolveTurn" | "subscribeTransitions">;
+  resolveBaselineIdentity?: typeof resolveWorktreeIdentity;
+  serverId: string | undefined;
   paseoHome: string;
   worktreesRoot: string | undefined;
   logger: pino.Logger;
 }
+
+interface TurnDiffSubscriptionSnapshot extends CheckoutDiffSnapshotPayload {
+  turnState?: string;
+}
+
+type TurnDiffCompare = Extract<SubscribeCheckoutDiffRequest["compare"], { mode: "turn" }>;
+type NonTurnDiffCompare = Exclude<SubscribeCheckoutDiffRequest["compare"], TurnDiffCompare>;
 
 /**
  * A client's checkout view, both sides: the read & live-stream side (status
@@ -149,6 +176,10 @@ export class CheckoutSession {
   private readonly github: ForgeService;
   private readonly checkoutDiffManager: CheckoutDiffSubscriber;
   private readonly gitMetadataGenerator: GitMetadataGenerator;
+  private readonly baselineStore: ManualBaselineStore;
+  private readonly turnDiffs: Pick<TurnDiffService, "resolveTurn" | "subscribeTransitions">;
+  private readonly resolveBaselineIdentity: typeof resolveWorktreeIdentity;
+  private readonly serverId: string | undefined;
   private readonly paseoHome: string;
   private readonly worktreesRoot: string | undefined;
   private readonly logger: pino.Logger;
@@ -162,6 +193,10 @@ export class CheckoutSession {
     this.github = options.github;
     this.checkoutDiffManager = options.checkoutDiffManager;
     this.gitMetadataGenerator = options.gitMetadataGenerator;
+    this.baselineStore = options.baselineStore;
+    this.turnDiffs = options.turnDiffs;
+    this.resolveBaselineIdentity = options.resolveBaselineIdentity ?? resolveWorktreeIdentity;
+    this.serverId = options.serverId;
     this.paseoHome = options.paseoHome;
     this.worktreesRoot = options.worktreesRoot;
     this.logger = options.logger;
@@ -236,13 +271,26 @@ export class CheckoutSession {
 
     try {
       const snapshot = await this.workspaceGitService.getSnapshot(resolvedCwd);
+      const checkpointBaseline = snapshot.git.isGit
+        ? await this.getCheckpointBaseline(resolvedCwd)
+        : null;
       this.host.emit({
         type: "checkout_status_response",
-        payload: buildCheckoutStatusPayloadFromSnapshot({
-          cwd,
-          requestId,
-          snapshot,
-        }),
+        payload: {
+          ...buildCheckoutStatusPayloadFromSnapshot({
+            cwd,
+            requestId,
+            snapshot,
+          }),
+          ...(checkpointBaseline
+            ? {
+                checkpointBaseline: {
+                  treeOid: checkpointBaseline.treeOid,
+                  capturedAt: checkpointBaseline.capturedAt,
+                },
+              }
+            : {}),
+        },
       });
     } catch (error) {
       this.host.emit({
@@ -260,6 +308,132 @@ export class CheckoutSession {
           hasRemote: false,
           remoteUrl: null,
           isPaseoOwnedWorktree: false,
+          error: toCheckoutError(error),
+          requestId,
+        },
+      });
+    }
+  }
+
+  async handleCheckpointCreateRequest(msg: CheckoutCheckpointCreateRequest): Promise<void> {
+    const { cwd, requestId } = msg;
+    const resolvedCwd = expandTilde(cwd);
+    let unpersistedCapture: WorktreeCapture | null = null;
+
+    try {
+      if (!this.serverId) {
+        throw new Error("Checkpoint capture is unavailable without a server identity");
+      }
+      const capture = await captureWorktree({
+        cwd: resolvedCwd,
+        paseoHome: this.paseoHome,
+        serverId: this.serverId,
+        captureId: baselineCaptureId(randomUUID()),
+        purpose: "baseline",
+      });
+      if (capture.status === "failed") {
+        throw new Error(capture.error);
+      }
+      unpersistedCapture = capture;
+      const baseline: ManualBaseline = {
+        gitCommonDir: capture.gitCommonDir,
+        worktreeRoot: capture.worktreeRoot,
+        treeOid: capture.treeOid,
+        refName: capture.refName,
+        capturedAt: new Date(capture.captureCompletedAt).toISOString(),
+      };
+      const previous = await this.baselineStore.replace(baseline);
+      unpersistedCapture = null;
+      if (previous) {
+        await releaseWorktreeCapture(previous).catch((error) => {
+          this.logger.warn(
+            { err: error, refName: previous.refName },
+            "Failed to release replaced checkpoint capture",
+          );
+        });
+      }
+      this.host.emit({
+        type: "checkout.checkpoint.create.response",
+        payload: {
+          cwd,
+          treeOid: baseline.treeOid,
+          capturedAt: baseline.capturedAt,
+          error: null,
+          requestId,
+        },
+      });
+      await this.workspaceGitService
+        .getSnapshot(resolvedCwd, {
+          force: true,
+          includeForge: false,
+          reason: "checkpoint-created",
+        })
+        .catch((error) => {
+          this.logger.warn(
+            { err: error, cwd: resolvedCwd },
+            "Failed to refresh checkout status after checkpoint creation",
+          );
+        });
+    } catch (error) {
+      if (unpersistedCapture) {
+        await releaseWorktreeCapture(unpersistedCapture).catch((releaseError) => {
+          this.logger.warn(
+            { err: releaseError, refName: unpersistedCapture?.refName },
+            "Failed to release unpersisted checkpoint capture",
+          );
+        });
+      }
+      this.host.emit({
+        type: "checkout.checkpoint.create.response",
+        payload: {
+          cwd,
+          treeOid: null,
+          capturedAt: null,
+          error: toCheckoutError(error),
+          requestId,
+        },
+      });
+    }
+  }
+
+  async handleCheckpointClearRequest(msg: CheckoutCheckpointClearRequest): Promise<void> {
+    const { cwd, requestId } = msg;
+    const resolvedCwd = expandTilde(cwd);
+
+    try {
+      const identity = await this.resolveBaselineIdentity(resolvedCwd);
+      const previous = await this.baselineStore.clear(identity);
+      if (previous) {
+        await releaseWorktreeCapture(previous).catch((error) => {
+          this.logger.warn(
+            { err: error, refName: previous.refName },
+            "Failed to release cleared checkpoint capture",
+          );
+        });
+      }
+      this.host.emit({
+        type: "checkout.checkpoint.clear.response",
+        payload: { cwd, success: true, error: null, requestId },
+      });
+      this.checkoutDiffManager.scheduleRefreshForCwd(resolvedCwd);
+      await this.workspaceGitService
+        .getSnapshot(resolvedCwd, {
+          force: true,
+          includeForge: false,
+          reason: "checkpoint-cleared",
+        })
+        .catch((error) => {
+          this.logger.warn(
+            { err: error, cwd: resolvedCwd },
+            "Failed to refresh checkout status after checkpoint clear",
+          );
+        });
+    } catch (error) {
+      this.host.emit({
+        type: "checkout.checkpoint.clear.response",
+        payload: {
+          cwd,
+          success: false,
           error: toCheckoutError(error),
           requestId,
         },
@@ -403,19 +577,45 @@ export class CheckoutSession {
   async handleSubscribeDiffRequest(msg: SubscribeCheckoutDiffRequest): Promise<void> {
     const cwd = expandTilde(msg.cwd);
     this.diffSubscriptions.get(msg.subscriptionId)?.();
+    this.diffSubscriptions.delete(msg.subscriptionId);
+
+    if (msg.compare.mode === "turn") {
+      await this.handleSubscribeTurnDiffRequest(msg, cwd, msg.compare);
+      return;
+    }
+
+    let compare: CheckoutDiffCompareInput;
+    try {
+      compare = await this.resolveDiffCompare(cwd, msg.compare);
+    } catch (error) {
+      this.host.emit({
+        type: "subscribe_checkout_diff_response",
+        payload: {
+          subscriptionId: msg.subscriptionId,
+          cwd,
+          files: [],
+          error: toCheckoutError(error),
+          requestId: msg.requestId,
+        },
+      });
+      return;
+    }
+
     const abort = new AbortController();
     const unsubscribe = () => abort.abort();
     this.diffSubscriptions.set(msg.subscriptionId, unsubscribe);
+    const baseTreeOid = compare.mode === "checkpoint" ? compare.startTreeOid : undefined;
 
     try {
       const subscription = await this.checkoutDiffManager.subscribe(
-        { cwd, compare: msg.compare, signal: abort.signal },
+        { cwd, compare, signal: abort.signal },
         (snapshot) => {
           this.host.emit({
             type: "checkout_diff_update",
             payload: {
               subscriptionId: msg.subscriptionId,
               ...snapshot,
+              ...(baseTreeOid ? { baseTreeOid } : {}),
             },
           });
         },
@@ -426,6 +626,7 @@ export class CheckoutSession {
         payload: {
           subscriptionId: msg.subscriptionId,
           ...subscription.initial,
+          ...(baseTreeOid ? { baseTreeOid } : {}),
           requestId: msg.requestId,
         },
       });
@@ -436,6 +637,178 @@ export class CheckoutSession {
       unsubscribe();
       throw error;
     }
+  }
+
+  private async handleSubscribeTurnDiffRequest(
+    msg: SubscribeCheckoutDiffRequest,
+    cwd: string,
+    compare: TurnDiffCompare,
+  ): Promise<void> {
+    const agentId = compare.agentId;
+    if (!agentId) {
+      this.emitTurnDiffError(msg, cwd, "Turn diff mode requires an agentId");
+      return;
+    }
+    let isClosed = false;
+    let liveAbort: AbortController | null = null;
+    let generation = 0;
+    let refreshTail = Promise.resolve();
+    let isInitial = true;
+    const refresh = async () => {
+      const refreshGeneration = ++generation;
+      liveAbort?.abort();
+      liveAbort = null;
+      let snapshot: TurnDiffSubscriptionSnapshot;
+      try {
+        const resolved = await this.turnDiffs.resolveTurn(agentId, compare.turnId);
+        if (!resolved) {
+          // An agent with no recorded turns is an empty state, not a failure.
+          snapshot = { cwd, files: [], error: null, turnState: "none" };
+        } else if (resolved.kind === "unavailable") {
+          snapshot = {
+            cwd,
+            files: [],
+            error: toCheckoutError(new Error(resolved.error)),
+            ...(resolved.record.startTree ? { baseTreeOid: resolved.record.startTree } : {}),
+            turnState: resolved.record.outcome,
+          };
+        } else {
+          const abort = new AbortController();
+          liveAbort = abort;
+          const turnState = resolved.kind === "active" ? "active" : resolved.record.outcome;
+          const subscription = await this.checkoutDiffManager.subscribe(
+            {
+              cwd,
+              compare: {
+                mode: "turn",
+                startTreeOid: resolved.startTree,
+                ...(resolved.kind === "terminal" ? { targetTreeOid: resolved.endTree } : {}),
+                ignoreWhitespace: msg.compare.ignoreWhitespace === true,
+              },
+              signal: abort.signal,
+            },
+            (update) => {
+              if (isClosed || generation !== refreshGeneration) return;
+              this.emitTurnDiffSnapshot(
+                msg,
+                { ...update, baseTreeOid: resolved.startTree, turnState },
+                false,
+              );
+            },
+          );
+          snapshot = { ...subscription.initial, baseTreeOid: resolved.startTree, turnState };
+        }
+      } catch (error) {
+        snapshot = { cwd, files: [], error: toCheckoutError(error) };
+      }
+      if (isClosed || generation !== refreshGeneration) return;
+      this.emitTurnDiffSnapshot(msg, snapshot, isInitial);
+      isInitial = false;
+    };
+    const scheduleRefresh = () => {
+      refreshTail = refreshTail.then(refresh, refresh);
+      return refreshTail;
+    };
+    const unsubscribeTransitions = this.turnDiffs.subscribeTransitions((transition) => {
+      if (transition.agentId === agentId) void scheduleRefresh();
+    });
+    const unsubscribe = () => {
+      isClosed = true;
+      generation += 1;
+      liveAbort?.abort();
+      liveAbort = null;
+      unsubscribeTransitions();
+    };
+    this.diffSubscriptions.set(msg.subscriptionId, unsubscribe);
+    await scheduleRefresh();
+  }
+
+  private emitTurnDiffSnapshot(
+    msg: SubscribeCheckoutDiffRequest,
+    snapshot: TurnDiffSubscriptionSnapshot,
+    isInitial: boolean,
+  ): void {
+    if (isInitial) {
+      this.host.emit({
+        type: "subscribe_checkout_diff_response",
+        payload: {
+          subscriptionId: msg.subscriptionId,
+          ...snapshot,
+          requestId: msg.requestId,
+        },
+      });
+      return;
+    }
+    this.host.emit({
+      type: "checkout_diff_update",
+      payload: { subscriptionId: msg.subscriptionId, ...snapshot },
+    });
+  }
+
+  private emitTurnDiffError(
+    msg: SubscribeCheckoutDiffRequest,
+    cwd: string,
+    message: string,
+    turnState?: string,
+  ): void {
+    this.host.emit({
+      type: "subscribe_checkout_diff_response",
+      payload: {
+        subscriptionId: msg.subscriptionId,
+        cwd,
+        files: [],
+        error: toCheckoutError(new Error(message)),
+        ...(turnState ? { turnState } : {}),
+        requestId: msg.requestId,
+      },
+    });
+  }
+
+  private async resolveDiffCompare(
+    cwd: string,
+    compare: NonTurnDiffCompare,
+  ): Promise<CheckoutDiffCompareInput> {
+    if (compare.mode === "uncommitted") {
+      return {
+        mode: "uncommitted",
+        ignoreWhitespace: compare.ignoreWhitespace === true,
+      };
+    }
+    if (compare.mode === "base") {
+      return {
+        mode: "base",
+        ...(compare.baseRef ? { baseRef: compare.baseRef } : {}),
+        ignoreWhitespace: compare.ignoreWhitespace === true,
+      };
+    }
+
+    if (compare.treeOid) {
+      const identity = await this.resolveBaselineIdentity(cwd);
+      await runGitCommand(
+        ["--git-dir", identity.gitCommonDir, "cat-file", "-e", `${compare.treeOid}^{tree}`],
+        { cwd: identity.gitCommonDir, envOverlay: READ_ONLY_GIT_ENV },
+      );
+      return {
+        mode: "checkpoint",
+        startTreeOid: compare.treeOid,
+        ignoreWhitespace: compare.ignoreWhitespace === true,
+      };
+    }
+
+    const baseline = await this.getCheckpointBaseline(cwd);
+    if (!baseline) {
+      throw new Error("No baseline has been set for this checkout");
+    }
+    return {
+      mode: "checkpoint",
+      startTreeOid: baseline.treeOid,
+      ignoreWhitespace: compare.ignoreWhitespace === true,
+    };
+  }
+
+  private async getCheckpointBaseline(cwd: string): Promise<ManualBaseline | null> {
+    const identity = await this.resolveBaselineIdentity(cwd);
+    return this.baselineStore.get(identity);
   }
 
   handleUnsubscribeDiffRequest(msg: UnsubscribeCheckoutDiffRequest): void {
@@ -481,12 +854,23 @@ export class CheckoutSession {
   emitStatusUpdate(cwd: string, snapshot: WorkspaceGitRuntimeSnapshot): void {
     try {
       const requestId = `subscription:${cwd}`;
+      const checkpointBaseline = snapshot.git.repoRoot
+        ? this.baselineStore.peek(snapshot.git.repoRoot)
+        : null;
       const payload = {
         ...buildCheckoutStatusPayloadFromSnapshot({
           cwd,
           requestId,
           snapshot,
         }),
+        ...(checkpointBaseline
+          ? {
+              checkpointBaseline: {
+                treeOid: checkpointBaseline.treeOid,
+                capturedAt: checkpointBaseline.capturedAt,
+              },
+            }
+          : {}),
         prStatus: buildCheckoutPrStatusPayloadFromSnapshot({
           cwd,
           requestId,

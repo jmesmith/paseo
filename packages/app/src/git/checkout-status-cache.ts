@@ -8,7 +8,10 @@ import {
   invalidatePrPaneTimelineForCheckout,
 } from "@/git/query-keys";
 import { type CheckoutPrStatusPayload, normalizeCheckoutPrStatusPayload } from "@/git/pr-status";
-import { expireStaleDiffModeOverrides } from "@/review/store";
+import {
+  expireWorkingDiffComparisons,
+  resetCheckpointComparisons,
+} from "@/git/working-diff-comparison";
 
 export type CheckoutStatusPayload = CheckoutStatusResponse["payload"];
 export type { CheckoutPrStatusPayload } from "@/git/pr-status";
@@ -19,7 +22,23 @@ export interface CheckoutStatusClient {
 
 // Checkout status enters the app through exactly two doors: daemon pushes
 // (applyCheckoutStatusUpdateFromEvent) and query fetches (fetchCheckoutStatus). Both run
-// the dirty-state reactions, so they hold regardless of which screens are mounted.
+// the selection reactions, so they hold regardless of which screens are mounted.
+
+function applyCheckoutStatusSelectionReactions(
+  serverId: string,
+  payload: CheckoutStatusPayload,
+): void {
+  expireWorkingDiffComparisons({
+    serverId,
+    cwd: payload.cwd,
+    isDirty: payload.isGit && payload.isDirty,
+  });
+  const hasAuthoritativeBaselineAbsence =
+    payload.error === null && payload.checkpointBaseline === undefined;
+  if (hasAuthoritativeBaselineAbsence) {
+    resetCheckpointComparisons({ serverId, cwd: payload.cwd });
+  }
+}
 
 export async function fetchCheckoutStatus({
   client,
@@ -31,7 +50,7 @@ export async function fetchCheckoutStatus({
   cwd: string;
 }): Promise<CheckoutStatusPayload> {
   const payload = await client.getCheckoutStatus(cwd);
-  expireStaleDiffModeOverrides({ serverId, cwd, isDirty: payload.isGit && payload.isDirty });
+  applyCheckoutStatusSelectionReactions(serverId, payload);
   return payload;
 }
 
@@ -71,11 +90,7 @@ export function applyCheckoutStatusUpdateFromEvent({
   void queryClient.invalidateQueries({
     queryKey: checkoutCommitsQueryKey(serverId, payload.cwd),
   });
-  expireStaleDiffModeOverrides({
-    serverId,
-    cwd: payload.cwd,
-    isDirty: payload.isGit && payload.isDirty,
-  });
+  applyCheckoutStatusSelectionReactions(serverId, payload);
 
   if (!prStatus) {
     return;

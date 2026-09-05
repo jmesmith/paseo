@@ -4,6 +4,16 @@ import type { AgentPromptContentBlock, AgentPromptInput } from "./agent-sdk-type
 
 const REVIEW_LINE_MARKERS = { add: "+", remove: "-", context: " " } as const;
 
+function getReviewCompareLabel(attachment: Extract<AgentAttachment, { type: "review" }>): string {
+  if (attachment.compareMode === "checkpoint") {
+    return "since baseline";
+  }
+  if (attachment.compareMode === "turn") {
+    return "latest turn";
+  }
+  return attachment.mode;
+}
+
 export function buildAgentPrompt(
   text: string,
   images?: Array<{ data: string; mimeType: string }>,
@@ -89,7 +99,8 @@ export function renderPromptAttachmentAsText(attachment: AgentAttachment): strin
       return attachment.text;
     }
     case "review": {
-      const lines = [`Paseo review attachment (${attachment.mode})`, `CWD: ${attachment.cwd}`];
+      const compareLabel = getReviewCompareLabel(attachment);
+      const lines = [`Paseo review attachment (${compareLabel})`, `CWD: ${attachment.cwd}`];
       if (attachment.baseRef) {
         lines.push(`Base: ${attachment.baseRef}`);
       }

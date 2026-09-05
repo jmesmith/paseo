@@ -5,6 +5,7 @@ import {
   type DaemonClientTrace,
   type DaemonTransport,
   type Logger,
+  UnsupportedDaemonFeatureError,
 } from "./daemon-client";
 import { CLIENT_CAPS } from "@getpaseo/protocol/client-capabilities";
 import { BROWSER_AUTOMATION_COMMAND_NAMES } from "@getpaseo/protocol/browser-automation/rpc-schemas";
@@ -176,6 +177,77 @@ function respondToScheduleRequest(
 }
 
 const clients: DaemonClient[] = [];
+
+interface GatedTurnDiffRpcCase {
+  name: string;
+  feature: "checkoutCheckpoints" | "turnDiffHistory";
+  error: string;
+  call: (client: DaemonClient) => Promise<unknown>;
+}
+
+const gatedTurnDiffRpcCases: GatedTurnDiffRpcCase[] = [
+  {
+    name: "listAgentTurns",
+    feature: "turnDiffHistory",
+    error: "Update the host to view agent turn history.",
+    call: (client) => client.listAgentTurns("agent-1", { requestId: "req-turns-gated" }),
+  },
+  {
+    name: "createCheckoutCheckpoint",
+    feature: "checkoutCheckpoints",
+    error: "Update the host to use Baselines.",
+    call: (client) => client.createCheckoutCheckpoint("/tmp/project", "req-create-gated"),
+  },
+  {
+    name: "clearCheckoutCheckpoint",
+    feature: "checkoutCheckpoints",
+    error: "Update the host to use Baselines.",
+    call: (client) => client.clearCheckoutCheckpoint("/tmp/project", "req-clear-gated"),
+  },
+];
+
+async function expectCaptureSubscriptionDroppedOnDowngrade(
+  compare: Parameters<DaemonClient["subscribeCheckoutDiff"]>[1],
+  feature: "turnDiffs" | "checkoutCheckpoints",
+): Promise<void> {
+  const mock = createMockTransport();
+  const client = new DaemonClient({
+    url: "ws://test",
+    clientId: "clsk_unit_test",
+    reconnect: { enabled: false },
+    transportFactory: () => mock.transport,
+  });
+  clients.push(client);
+
+  const connectPromise = client.connect();
+  mock.triggerOpen({ features: { [feature]: true } });
+  await connectPromise;
+
+  const subscription = client.subscribeCheckoutDiff("/tmp/project", compare, {
+    subscriptionId: `checkout-${feature}`,
+  });
+  const request = parseSentFrame(mock.sent[0]);
+  mock.triggerMessage(
+    wrapSessionMessage({
+      type: "subscribe_checkout_diff_response",
+      payload: {
+        subscriptionId: `checkout-${feature}`,
+        cwd: "/tmp/project",
+        files: [],
+        error: null,
+        requestId: request.requestId,
+      },
+    }),
+  );
+  await subscription;
+
+  mock.triggerClose();
+  const reconnectPromise = client.connect();
+  mock.triggerOpen({ features: {} });
+  await reconnectPromise;
+
+  expect(mock.sent).toEqual([]);
+}
 
 afterEach(async () => {
   await Promise.all(clients.map((client) => client.close()));
@@ -743,6 +815,7 @@ test("advertises client capabilities in hello", async () => {
       provider_subagents: true,
       reasoning_merge_enum: true,
       terminal_reflowable_snapshot: true,
+      timeline_notifications: true,
       browser_host: {
         supportedCommands: ["list_tabs"],
         hostKind: "desktop app",
@@ -1252,6 +1325,110 @@ test("lists the full agent prompt index", async () => {
     prompts: [{ seq: 1, preview: "First prompt" }],
   });
 });
+
+test("lists captured turns for an agent", async () => {
+  const logger = createMockLogger();
+  const mock = createMockTransport();
+  const client = new DaemonClient({
+    url: "ws://test",
+    clientId: "clsk_unit_test",
+    logger,
+    reconnect: { enabled: false },
+    transportFactory: () => mock.transport,
+  });
+  clients.push(client);
+
+  const connectPromise = client.connect();
+  mock.triggerOpen({ features: { turnDiffHistory: true } });
+  await connectPromise;
+
+  const responsePromise = client.listAgentTurns("agent-1", { requestId: "req-turns-1" });
+
+  expect(parseSentFrame(mock.sent[0])).toEqual({
+    type: "agent.turns.list.request",
+    requestId: "req-turns-1",
+    agentId: "agent-1",
+  });
+
+  mock.triggerMessage(
+    wrapSessionMessage({
+      type: "agent.turns.list.response",
+      payload: {
+        requestId: "req-turns-1",
+        agentId: "agent-1",
+        turns: [
+          {
+            turnRecordId: "turn-record-1",
+            turnId: "provider-turn-1",
+            startedAt: "2026-08-24T12:00:00.000Z",
+            completedAt: "2026-08-24T12:01:00.000Z",
+            outcome: "completed",
+            captureFailureReason: null,
+            hasDiff: true,
+          },
+        ],
+        error: null,
+      },
+    }),
+  );
+
+  await expect(responsePromise).resolves.toMatchObject({
+    agentId: "agent-1",
+    turns: [{ turnRecordId: "turn-record-1", hasDiff: true }],
+  });
+});
+
+test.each(gatedTurnDiffRpcCases)(
+  "$name rejects a connected host without $feature before sending",
+  async ({ feature, error, call }) => {
+    const mock = createMockTransport();
+    const client = new DaemonClient({
+      url: "ws://test",
+      clientId: "clsk_unit_test",
+      reconnect: { enabled: false },
+      transportFactory: () => mock.transport,
+    });
+    clients.push(client);
+
+    const connectPromise = client.connect();
+    mock.triggerOpen({ features: {} });
+    await connectPromise;
+
+    await expect(call(client)).rejects.toMatchObject({
+      name: UnsupportedDaemonFeatureError.name,
+      feature,
+      message: error,
+    });
+    expect(mock.sent).toEqual([]);
+  },
+);
+
+test.each(gatedTurnDiffRpcCases)(
+  "$name rejects a queued request after a downgraded hello without $feature",
+  async ({ feature, error, call }) => {
+    const mock = createMockTransport();
+    const client = new DaemonClient({
+      url: "ws://test",
+      clientId: "clsk_unit_test",
+      reconnect: { enabled: false },
+      transportFactory: () => mock.transport,
+    });
+    clients.push(client);
+
+    const connectPromise = client.connect();
+    const requestPromise = call(client);
+    const rejection = expect(requestPromise).rejects.toMatchObject({
+      name: UnsupportedDaemonFeatureError.name,
+      feature,
+      message: error,
+    });
+
+    mock.triggerOpen({ features: {} });
+    await connectPromise;
+    await rejection;
+    expect(mock.sent).toEqual([]);
+  },
+);
 
 test("honors explicit fetchAgents timeout below the session RPC default", async () => {
   useHeartbeatClock();
@@ -1986,6 +2163,49 @@ test("file context action RPCs correlate success and error responses", async () 
     success: false,
     error: { code: "NOT_GIT_REPO", message: "Not a git repository" },
   });
+});
+
+test("serializes plugin source suffixes through the legacy path field", async () => {
+  const mock = createMockTransport();
+  const client = new DaemonClient({
+    url: "ws://test",
+    clientId: "clsk_plugin_source",
+    logger: createMockLogger(),
+    reconnect: { enabled: false },
+    transportFactory: () => mock.transport,
+  });
+  clients.push(client);
+
+  const connectPromise = client.connect();
+  mock.triggerOpen();
+  await connectPromise;
+
+  const installPromise = client.installPluginSource({
+    source: "owner/repository:plugins/review",
+  });
+  const request = parseSentFrame(mock.sent.at(-1));
+  expect(request).toEqual({
+    type: "plugin.source.install.request",
+    requestId: expect.any(String),
+    source: "owner/repository",
+    pluginPath: "plugins/review",
+  });
+  mock.triggerMessage(
+    wrapSessionMessage({
+      type: "plugin.source.install.response",
+      payload: {
+        requestId: request.requestId,
+        plugin: {
+          id: "review",
+          path: "/plugins/review",
+          enabled: true,
+          status: "running",
+        },
+      },
+    }),
+  );
+
+  await expect(installPromise).resolves.toMatchObject({ id: "review", status: "running" });
 });
 
 test("a connection loss rejects an in-flight file context action", async () => {
@@ -3489,6 +3709,89 @@ test("subscribes to checkout diff updates via RPC handshake", async () => {
   });
 });
 
+test("rejects unsupported turn diff subscriptions before sending", async () => {
+  const mock = createMockTransport();
+  const client = new DaemonClient({
+    url: "ws://test",
+    clientId: "clsk_unit_test",
+    reconnect: { enabled: false },
+    transportFactory: () => mock.transport,
+  });
+  clients.push(client);
+
+  const connectPromise = client.connect();
+  mock.triggerOpen();
+  await connectPromise;
+
+  await expect(
+    client.subscribeCheckoutDiff("/tmp/project", { mode: "turn", agentId: "agent-1" }),
+  ).rejects.toThrow("Update the host to compare agent turns");
+  expect(mock.sent).toEqual([]);
+});
+
+test("rejects unsupported checkpoint subscriptions before sending", async () => {
+  const mock = createMockTransport();
+  const client = new DaemonClient({
+    url: "ws://test",
+    clientId: "clsk_unit_test",
+    reconnect: { enabled: false },
+    transportFactory: () => mock.transport,
+  });
+  clients.push(client);
+
+  const connectPromise = client.connect();
+  mock.triggerOpen();
+  await connectPromise;
+
+  await expect(
+    client.subscribeCheckoutDiff("/tmp/project", { mode: "checkpoint" }),
+  ).rejects.toThrow("Update the host to use Baselines");
+  expect(mock.sent).toEqual([]);
+});
+
+test("sends checkpoint tree identity to the daemon", async () => {
+  const mock = createMockTransport();
+  const client = new DaemonClient({
+    url: "ws://test",
+    clientId: "clsk_unit_test",
+    reconnect: { enabled: false },
+    transportFactory: () => mock.transport,
+  });
+  clients.push(client);
+
+  const connectPromise = client.connect();
+  mock.triggerOpen({ features: { checkoutCheckpoints: true } });
+  await connectPromise;
+
+  const responsePromise = client.subscribeCheckoutDiff(
+    "/tmp/project",
+    { mode: "checkpoint", treeOid: "baseline-a" },
+    { subscriptionId: "checkpoint-tree" },
+  );
+  const request = parseSentFrame(mock.sent[0]);
+  expect(request.compare).toEqual({ mode: "checkpoint", treeOid: "baseline-a" });
+
+  mock.triggerMessage(
+    wrapSessionMessage({
+      type: "subscribe_checkout_diff_response",
+      payload: {
+        subscriptionId: "checkpoint-tree",
+        cwd: "/tmp/project",
+        files: [],
+        error: null,
+        baseTreeOid: "baseline-a",
+        requestId: request.requestId,
+      },
+    }),
+  );
+
+  await expect(responsePromise).resolves.toMatchObject({
+    cwd: "/tmp/project",
+    files: [],
+    baseTreeOid: "baseline-a",
+  });
+});
+
 test("getCheckoutDiff uses one-shot subscription protocol", async () => {
   const logger = createMockLogger();
   const mock = createMockTransport();
@@ -3527,6 +3830,8 @@ test("getCheckoutDiff uses one-shot subscription protocol", async () => {
           cwd: "/tmp/project",
           files: [],
           error: null,
+          baseTreeOid: "baseline-a",
+          turnState: "completed",
           requestId: subscribeRequest.requestId,
         },
       },
@@ -3537,6 +3842,8 @@ test("getCheckoutDiff uses one-shot subscription protocol", async () => {
     cwd: "/tmp/project",
     files: [],
     error: null,
+    baseTreeOid: "baseline-a",
+    turnState: "completed",
     requestId: subscribeRequest.requestId,
   });
 
@@ -4215,6 +4522,57 @@ test("resubscribes checkout diff streams after reconnect", async () => {
   expect(z.string().parse(request.requestId).length).toBeGreaterThan(0);
 });
 
+test("drops a turn diff subscription after reconnecting without turn diffs", async () => {
+  await expectCaptureSubscriptionDroppedOnDowngrade(
+    { mode: "turn", agentId: "agent-1" },
+    "turnDiffs",
+  );
+});
+
+test("drops a checkpoint subscription after reconnecting without checkpoints", async () => {
+  await expectCaptureSubscriptionDroppedOnDowngrade({ mode: "checkpoint" }, "checkoutCheckpoints");
+});
+
+test("clears a checkout checkpoint through its namespaced RPC", async () => {
+  const mock = createMockTransport();
+  const client = new DaemonClient({
+    url: "ws://test",
+    clientId: "clsk_unit_test",
+    reconnect: { enabled: false },
+    transportFactory: () => mock.transport,
+  });
+  clients.push(client);
+
+  const connectPromise = client.connect();
+  mock.triggerOpen({ features: { checkoutCheckpoints: true } });
+  await connectPromise;
+
+  const promise = client.clearCheckoutCheckpoint("/tmp/project", "req-clear");
+  expect(parseSentFrame(mock.sent[0])).toEqual({
+    type: "checkout.checkpoint.clear.request",
+    cwd: "/tmp/project",
+    requestId: "req-clear",
+  });
+
+  mock.triggerMessage(
+    wrapSessionMessage({
+      type: "checkout.checkpoint.clear.response",
+      payload: {
+        cwd: "/tmp/project",
+        success: true,
+        error: null,
+        requestId: "req-clear",
+      },
+    }),
+  );
+  await expect(promise).resolves.toEqual({
+    cwd: "/tmp/project",
+    success: true,
+    error: null,
+    requestId: "req-clear",
+  });
+});
+
 test("fetches agents via RPC with filters, sort, and pagination", async () => {
   const logger = createMockLogger();
   const mock = createMockTransport();
@@ -4456,6 +4814,7 @@ test("fetches scoped recent provider sessions", async () => {
     providers: ["my-claude"],
     since: "2026-04-30T00:00:00.000Z",
     limit: 25,
+    query: "invoice",
   });
 
   expect(mock.sent).toHaveLength(1);
@@ -4468,6 +4827,7 @@ test("fetches scoped recent provider sessions", async () => {
       providers?: string[];
       since?: string;
       limit?: number;
+      query?: string;
     };
   };
   expect(request.message).toMatchObject({
@@ -4476,6 +4836,7 @@ test("fetches scoped recent provider sessions", async () => {
     providers: ["my-claude"],
     since: "2026-04-30T00:00:00.000Z",
     limit: 25,
+    query: "invoice",
   });
 
   mock.triggerMessage(

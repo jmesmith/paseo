@@ -1,11 +1,13 @@
 import type { z } from "zod";
 import { CLIENT_CAPS, type ClientCapability } from "@getpaseo/protocol/client-capabilities";
 import type { AgentAttentionNotificationPayload } from "@getpaseo/protocol/agent-attention-notification";
+import { parsePluginSourceReference } from "@getpaseo/protocol/plugin-source-reference";
 import {
   AgentCreateFailedStatusPayloadSchema,
   AgentCreatedStatusPayloadSchema,
   AgentRefreshedStatusPayloadSchema,
   AgentResumedStatusPayloadSchema,
+  CheckoutDiffCompareSchema,
   CheckoutRenameBranchResponseSchema,
   parseServerInfoStatusPayload,
   RenameTerminalResponseSchema,
@@ -30,6 +32,7 @@ import type {
   FileVersion,
   FileWriteResult,
   FetchAgentTimelineResponseMessage,
+  AgentTurnsListResponseMessage,
   AgentForkContextResponseMessage,
   GitSetupOptions,
   CheckoutStatusResponse,
@@ -41,6 +44,8 @@ import type {
   CheckoutPullResponse,
   CheckoutPushResponse,
   CheckoutRefreshResponse,
+  CheckoutCheckpointCreateResponse,
+  CheckoutCheckpointClearResponse,
   CheckoutPrCreateResponse,
   CheckoutPrMergeResponse,
   CheckoutPrMergeMethod,
@@ -309,7 +314,7 @@ export type BrowserAutomationExecuteResponseMessage = BrowserAutomationExecuteRe
 export interface DaemonClientConfig {
   url: string;
   clientId: string;
-  clientType?: "mobile" | "browser" | "cli" | "mcp";
+  clientType?: "mobile" | "browser" | "cli" | "mcp" | "hub";
   appVersion?: string;
   runtimeGeneration?: number | null;
   password?: string;
@@ -392,6 +397,7 @@ export interface CreatePaseoWorktreeInput extends Pick<
 > {}
 
 type CheckoutStatusPayload = CheckoutStatusResponse["payload"];
+type AgentTurnsListPayload = AgentTurnsListResponseMessage["payload"];
 type SubscribeCheckoutDiffPayload = Extract<
   SessionOutboundMessage,
   { type: "subscribe_checkout_diff_response" }
@@ -403,6 +409,9 @@ type CheckoutMergeFromBasePayload = CheckoutMergeFromBaseResponse["payload"];
 type CheckoutPullPayload = CheckoutPullResponse["payload"];
 type CheckoutPushPayload = CheckoutPushResponse["payload"];
 type CheckoutRefreshPayload = CheckoutRefreshResponse["payload"];
+type CheckoutCheckpointCreatePayload = CheckoutCheckpointCreateResponse["payload"];
+type CheckoutCheckpointClearPayload = CheckoutCheckpointClearResponse["payload"];
+type CheckoutDiffCompare = z.infer<typeof CheckoutDiffCompareSchema>;
 type CheckoutPrCreatePayload = CheckoutPrCreateResponse["payload"];
 type CheckoutPrMergePayload = CheckoutPrMergeResponse["payload"];
 type CheckoutForgeSetAutoMergePayload = CheckoutForgeSetAutoMergeResponse["payload"];
@@ -867,6 +876,18 @@ type CorrelatedResponsePayload<TType extends CorrelatedResponseType> = Extract<
   { type: TType }
 >["payload"];
 
+type TurnDiffServerFeature = "checkoutCheckpoints" | "turnDiffs" | "turnDiffHistory";
+
+export class UnsupportedDaemonFeatureError extends Error {
+  constructor(
+    readonly feature: TurnDiffServerFeature,
+    message: string,
+  ) {
+    super(message);
+    this.name = "UnsupportedDaemonFeatureError";
+  }
+}
+
 class DaemonRpcError extends Error {
   readonly requestId: string;
   readonly requestType?: string;
@@ -1043,6 +1064,7 @@ function toReasonCode(reason: string | null | undefined): string | null {
 
 interface PendingSend {
   message: SessionInboundMessage;
+  requiredFeature?: TurnDiffServerFeature;
   resolve: () => void;
   reject: (error: Error) => void;
   timeoutHandle: ReturnType<typeof setTimeout>;
@@ -1086,7 +1108,7 @@ export class DaemonClient {
     string,
     {
       cwd: string;
-      compare: { mode: "uncommitted" | "base"; baseRef?: string; ignoreWhitespace?: boolean };
+      compare: CheckoutDiffCompare;
     }
   >();
   private terminalDirectorySubscriptions = new Map<string, { cwd: string; workspaceId?: string }>();
@@ -1603,11 +1625,20 @@ export class DaemonClient {
    * is queued and will be sent once connected (or rejected after timeout).
    * This prevents waiters from hanging forever when called during connection.
    */
-  private sendSessionMessageOrThrow(message: SessionInboundMessage): Promise<void> {
+  private sendSessionMessageOrThrow(
+    message: SessionInboundMessage,
+    options?: { requiredFeature?: TurnDiffServerFeature },
+  ): Promise<void> {
     const status = this.connectionState.status;
 
     // If connected, send immediately
     if (this.transport && status === "connected") {
+      if (options?.requiredFeature) {
+        const unsupportedError = this.getUnsupportedServerFeatureError(options.requiredFeature);
+        if (unsupportedError) {
+          return Promise.reject(unsupportedError);
+        }
+      }
       const payload = SessionInboundMessageSchema.parse(message);
       this.sendJsonMessage("session", payload.type, { type: "session", message: payload });
       return Promise.resolve();
@@ -1625,7 +1656,13 @@ export class DaemonClient {
           reject(new Error(`Timed out waiting for connection to send message`));
         }, DEFAULT_SEND_QUEUE_TIMEOUT_MS);
 
-        this.pendingSendQueue.push({ message, resolve, reject, timeoutHandle });
+        this.pendingSendQueue.push({
+          message,
+          ...(options?.requiredFeature ? { requiredFeature: options.requiredFeature } : {}),
+          resolve,
+          reject,
+          timeoutHandle,
+        });
       });
     }
 
@@ -1642,14 +1679,21 @@ export class DaemonClient {
 
     for (const pending of queue) {
       clearTimeout(pending.timeoutHandle);
+      if (!this.transport || this.connectionState.status !== "connected") {
+        pending.reject(new Error("Connection lost before message could be sent"));
+        continue;
+      }
+      const unsupportedError = pending.requiredFeature
+        ? this.getUnsupportedServerFeatureError(pending.requiredFeature)
+        : null;
+      if (unsupportedError) {
+        pending.reject(unsupportedError);
+        continue;
+      }
       try {
-        if (this.transport && this.connectionState.status === "connected") {
-          const payload = SessionInboundMessageSchema.parse(pending.message);
-          this.sendJsonMessage("session", payload.type, { type: "session", message: payload });
-          pending.resolve();
-        } else {
-          pending.reject(new Error("Connection lost before message could be sent"));
-        }
+        const payload = SessionInboundMessageSchema.parse(pending.message);
+        this.sendJsonMessage("session", payload.type, { type: "session", message: payload });
+        pending.resolve();
       } catch (error) {
         pending.reject(error instanceof Error ? error : new Error(String(error)));
       }
@@ -1674,7 +1718,7 @@ export class DaemonClient {
     message: SessionInboundMessage;
     timeout?: number;
     select: (msg: SessionOutboundMessage) => T | null;
-    options?: { skipQueue?: boolean };
+    options?: { skipQueue?: boolean; requiredFeature?: TurnDiffServerFeature };
   }): Promise<T> {
     const timeout = params.timeout ?? DEFAULT_SESSION_RPC_TIMEOUT_MS;
     const { promise, cancel } = this.waitForWithCancel<RpcWaitResult<T>>(
@@ -1701,7 +1745,11 @@ export class DaemonClient {
     );
 
     try {
-      await this.sendSessionMessageOrThrow(params.message);
+      const requiredFeature = params.options?.requiredFeature;
+      await this.sendSessionMessageOrThrow(
+        params.message,
+        requiredFeature ? { requiredFeature } : undefined,
+      );
     } catch (error) {
       const err = error instanceof Error ? error : new Error(String(error));
       cancel(err);
@@ -1724,7 +1772,7 @@ export class DaemonClient {
     message: SessionInboundMessage;
     timeout?: number;
     responseType: TResponseType;
-    options?: { skipQueue?: boolean };
+    options?: { skipQueue?: boolean; requiredFeature?: TurnDiffServerFeature };
     selectPayload?: (payload: CorrelatedResponsePayload<TResponseType>) => TResult | null;
   }): Promise<TResult> {
     return this.sendRequest({
@@ -1757,6 +1805,7 @@ export class DaemonClient {
     message: { type: SessionInboundMessage["type"] } & Record<string, unknown>;
     responseType: TResponseType;
     timeout?: number;
+    requiredFeature?: TurnDiffServerFeature;
     selectPayload?: (payload: CorrelatedResponsePayload<TResponseType>) => TResult | null;
   }): Promise<TResult> {
     const resolvedRequestId = this.createRequestId(params.requestId);
@@ -1769,7 +1818,10 @@ export class DaemonClient {
       message,
       responseType: params.responseType,
       timeout: params.timeout,
-      options: { skipQueue: true },
+      options: {
+        skipQueue: true,
+        ...(params.requiredFeature ? { requiredFeature: params.requiredFeature } : {}),
+      },
       ...(params.selectPayload ? { selectPayload: params.selectPayload } : {}),
     });
   }
@@ -1784,6 +1836,7 @@ export class DaemonClient {
       unknown
     >;
     timeout?: number;
+    requiredFeature?: TurnDiffServerFeature;
     selectPayload?: (payload: CorrelatedResponsePayload<TResponseType>) => TResult | null;
   }): Promise<TResult> {
     const responseType = params.message.type.replace(/\.request$/, ".response") as TResponseType;
@@ -2095,6 +2148,7 @@ export class DaemonClient {
       ...(options?.providers ? { providers: options.providers } : {}),
       ...(options?.since ? { since: options.since } : {}),
       ...(options?.limit ? { limit: options.limit } : {}),
+      ...(options?.query !== undefined ? { query: options.query } : {}),
     });
     return this.sendRequest({
       requestId: resolvedRequestId,
@@ -2390,6 +2444,16 @@ export class DaemonClient {
     });
   }
 
+  async runWorkspaceSetup(
+    workspaceId: string,
+    requestId?: string,
+  ): Promise<Extract<SessionOutboundMessage, { type: "workspace.setup.run.response" }>["payload"]> {
+    return this.sendNamespacedCorrelatedSessionRequest<"workspace.setup.run.response">({
+      requestId,
+      message: { type: "workspace.setup.run.request", workspaceId },
+    });
+  }
+
   async fetchAgent(options: FetchAgentOptions): Promise<FetchAgentResult | null>;
   async fetchAgent(agentId: string, requestId?: string): Promise<FetchAgentResult | null>;
   async fetchAgent(
@@ -2436,6 +2500,15 @@ export class DaemonClient {
       return;
     }
     for (const [subscriptionId, subscription] of this.checkoutDiffSubscriptions) {
+      const unsupportedError = this.getCheckoutDiffCompareUnsupportedError(subscription.compare);
+      if (unsupportedError) {
+        this.checkoutDiffSubscriptions.delete(subscriptionId);
+        this.logger.warn(
+          { subscriptionId, mode: subscription.compare.mode },
+          unsupportedError.message,
+        );
+        continue;
+      }
       const message = SessionInboundMessageSchema.parse({
         type: "subscribe_checkout_diff_request",
         subscriptionId,
@@ -2882,6 +2955,19 @@ export class DaemonClient {
     return payload;
   }
 
+  async appendAgentTimelineItem(
+    agentId: string,
+    item: Omit<import("@getpaseo/protocol/agent-types").PluginTimelineItem, "pluginId">,
+  ): Promise<{ seq: number; epoch: string }> {
+    const requestId = this.createRequestId();
+    const payload = await this.sendCorrelatedSessionRequest({
+      requestId,
+      message: { type: "agent.timeline.append.request", requestId, agentId, item },
+      responseType: "agent.timeline.append.response",
+    });
+    return { seq: payload.seq, epoch: payload.epoch };
+  }
+
   async listAgentTimelinePrompts(
     agentId: string,
     options: { requestId?: string; timeout?: number } = {},
@@ -2906,6 +2992,30 @@ export class DaemonClient {
     if (payload.error) {
       throw new Error(payload.error);
     }
+    return payload;
+  }
+
+  async listAgentTurns(
+    agentId: string,
+    options: { requestId?: string; timeout?: number } = {},
+  ): Promise<AgentTurnsListPayload> {
+    const requestId = this.createRequestId(options.requestId);
+    const message = SessionInboundMessageSchema.parse({
+      type: "agent.turns.list.request",
+      agentId,
+      requestId,
+    });
+    const payload = await this.sendRequest({
+      requestId,
+      message,
+      timeout: options.timeout,
+      options: { skipQueue: true, requiredFeature: "turnDiffHistory" },
+      select: (response) =>
+        response.type === "agent.turns.list.response" && response.payload.requestId === requestId
+          ? response.payload
+          : null,
+    });
+    if (payload.error) throw new Error(payload.error);
     return payload;
   }
 
@@ -3675,30 +3785,75 @@ export class DaemonClient {
     return responsePromise;
   }
 
-  private normalizeCheckoutDiffCompare(compare: {
-    mode: "uncommitted" | "base";
-    baseRef?: string;
-    ignoreWhitespace?: boolean;
-  }): { mode: "uncommitted" | "base"; baseRef?: string; ignoreWhitespace?: boolean } {
+  private normalizeCheckoutDiffCompare(compare: CheckoutDiffCompare): CheckoutDiffCompare {
+    const ignoreWhitespace = compare.ignoreWhitespace === true ? true : undefined;
     if (compare.mode === "uncommitted") {
-      return compare.ignoreWhitespace === true
-        ? { mode: "uncommitted", ignoreWhitespace: true }
-        : { mode: "uncommitted" };
+      const trimmedBaseRef = compare.baseRef?.trim();
+      return {
+        mode: "uncommitted",
+        ...(trimmedBaseRef ? { baseRef: trimmedBaseRef } : {}),
+        ...(ignoreWhitespace ? { ignoreWhitespace } : {}),
+      };
+    }
+    if (compare.mode === "checkpoint") {
+      const treeOid = compare.treeOid?.trim();
+      return {
+        mode: "checkpoint",
+        ...(treeOid ? { treeOid } : {}),
+        ...(ignoreWhitespace ? { ignoreWhitespace } : {}),
+      };
+    }
+    if (compare.mode === "turn") {
+      const agentId = compare.agentId.trim();
+      const turnId = compare.turnId?.trim();
+      return {
+        mode: "turn",
+        agentId,
+        ...(turnId ? { turnId } : {}),
+        ...(ignoreWhitespace ? { ignoreWhitespace } : {}),
+      };
     }
     const trimmedBaseRef = compare.baseRef?.trim();
-    if (!trimmedBaseRef) {
-      return compare.ignoreWhitespace === true
-        ? { mode: "base", ignoreWhitespace: true }
-        : { mode: "base" };
+    return {
+      mode: "base",
+      ...(trimmedBaseRef ? { baseRef: trimmedBaseRef } : {}),
+      ...(ignoreWhitespace ? { ignoreWhitespace } : {}),
+    };
+  }
+
+  private getUnsupportedServerFeatureError(
+    feature: TurnDiffServerFeature,
+  ): UnsupportedDaemonFeatureError | null {
+    if (this.lastServerInfoMessage?.features?.[feature] === true) {
+      return null;
     }
-    return compare.ignoreWhitespace === true
-      ? { mode: "base", baseRef: trimmedBaseRef, ignoreWhitespace: true }
-      : { mode: "base", baseRef: trimmedBaseRef };
+    if (feature === "turnDiffs") {
+      return new UnsupportedDaemonFeatureError(feature, "Update the host to compare agent turns.");
+    }
+    if (feature === "turnDiffHistory") {
+      return new UnsupportedDaemonFeatureError(
+        feature,
+        "Update the host to view agent turn history.",
+      );
+    }
+    return new UnsupportedDaemonFeatureError(feature, "Update the host to use Baselines.");
+  }
+
+  private getCheckoutDiffCompareUnsupportedError(
+    compare: CheckoutDiffCompare,
+  ): UnsupportedDaemonFeatureError | null {
+    if (compare.mode === "turn") {
+      return this.getUnsupportedServerFeatureError("turnDiffs");
+    }
+    if (compare.mode === "checkpoint") {
+      return this.getUnsupportedServerFeatureError("checkoutCheckpoints");
+    }
+    return null;
   }
 
   async getCheckoutDiff(
     cwd: string,
-    compare: { mode: "uncommitted" | "base"; baseRef?: string; ignoreWhitespace?: boolean },
+    compare: CheckoutDiffCompare,
     requestId?: string,
   ): Promise<CheckoutDiffPayload> {
     const oneShotSubscriptionId = `oneshot-checkout-diff:${crypto.randomUUID()}`;
@@ -3712,6 +3867,8 @@ export class DaemonClient {
         files: payload.files,
         error: payload.error,
         diffTooLarge: payload.diffTooLarge,
+        baseTreeOid: payload.baseTreeOid,
+        turnState: payload.turnState,
         requestId: payload.requestId,
       };
     } finally {
@@ -3725,11 +3882,15 @@ export class DaemonClient {
 
   async subscribeCheckoutDiff(
     cwd: string,
-    compare: { mode: "uncommitted" | "base"; baseRef?: string; ignoreWhitespace?: boolean },
+    compare: CheckoutDiffCompare,
     options?: { subscriptionId?: string; requestId?: string },
   ): Promise<SubscribeCheckoutDiffPayload> {
     const subscriptionId = options?.subscriptionId ?? crypto.randomUUID();
     const normalizedCompare = this.normalizeCheckoutDiffCompare(compare);
+    const unsupportedError = this.getCheckoutDiffCompareUnsupportedError(normalizedCompare);
+    if (unsupportedError) {
+      throw unsupportedError;
+    }
     const previousSubscription = this.checkoutDiffSubscriptions.get(subscriptionId) ?? null;
     this.checkoutDiffSubscriptions.set(subscriptionId, {
       cwd,
@@ -3858,6 +4019,34 @@ export class DaemonClient {
         cwd,
       },
       responseType: "checkout.refresh.response",
+    });
+  }
+
+  async createCheckoutCheckpoint(
+    cwd: string,
+    requestId?: string,
+  ): Promise<CheckoutCheckpointCreatePayload> {
+    return this.sendNamespacedCorrelatedSessionRequest<"checkout.checkpoint.create.response">({
+      requestId,
+      requiredFeature: "checkoutCheckpoints",
+      message: {
+        type: "checkout.checkpoint.create.request",
+        cwd,
+      },
+    });
+  }
+
+  async clearCheckoutCheckpoint(
+    cwd: string,
+    requestId?: string,
+  ): Promise<CheckoutCheckpointClearPayload> {
+    return this.sendNamespacedCorrelatedSessionRequest<"checkout.checkpoint.clear.response">({
+      requestId,
+      requiredFeature: "checkoutCheckpoints",
+      message: {
+        type: "checkout.checkpoint.clear.request",
+        cwd,
+      },
     });
   }
 
@@ -4680,12 +4869,33 @@ export class DaemonClient {
     });
   }
 
-  async connectHub(hubUrl: string, token: string, requestId?: string) {
+  async connectHub(
+    hubUrl: string,
+    token: string,
+    permissions: readonly string[] = [],
+    requestId?: string,
+  ) {
     this.requireHubRelationshipSupport();
     return this.sendCorrelatedSessionRequest({
       requestId,
-      message: { type: "hub.management.daemon.connect.request", hubUrl, token },
+      message: { type: "hub.management.daemon.connect.request", hubUrl, token, permissions },
       responseType: "hub.management.daemon.connect.response",
+    });
+  }
+
+  async updateHubPermissions(
+    input: { grant?: readonly string[]; revoke?: readonly string[] },
+    requestId?: string,
+  ) {
+    this.requireHubRelationshipSupport();
+    return this.sendCorrelatedSessionRequest({
+      requestId,
+      message: {
+        type: "hub.management.daemon.permissions.update.request",
+        grant: input.grant ?? [],
+        revoke: input.revoke ?? [],
+      },
+      responseType: "hub.management.daemon.permissions.update.response",
     });
   }
 
@@ -4950,12 +5160,19 @@ export class DaemonClient {
     source: string;
     id?: string;
     ref?: string;
-    pluginPath?: string;
   }): Promise<PluginListItem> {
     const requestId = this.createRequestId();
+    const reference = parsePluginSourceReference(input.source);
     const payload = await this.sendCorrelatedSessionRequest({
       requestId,
-      message: { type: "plugin.source.install.request", requestId, ...input },
+      message: {
+        type: "plugin.source.install.request",
+        requestId,
+        source: reference.source,
+        ...(reference.pluginPath ? { pluginPath: reference.pluginPath } : {}),
+        ...(input.id ? { id: input.id } : {}),
+        ...(input.ref ? { ref: input.ref } : {}),
+      },
       responseType: "plugin.source.install.response",
     });
     return payload.plugin;
@@ -5603,6 +5820,7 @@ export class DaemonClient {
           [CLIENT_CAPS.providerSubagents]: true,
           [CLIENT_CAPS.projectUpdates]: true,
           [CLIENT_CAPS.compactProviderSnapshots]: true,
+          [CLIENT_CAPS.timelineNotifications]: true,
           ...this.config.capabilities,
         },
         ...(this.config.appVersion ? { appVersion: this.config.appVersion } : {}),

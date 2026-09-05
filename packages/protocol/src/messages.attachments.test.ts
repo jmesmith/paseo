@@ -140,6 +140,27 @@ describe("shared messages attachments", () => {
     ]);
   });
 
+  it("keeps the optional review comparison mode", () => {
+    const parsed = SendAgentMessageRequestSchema.parse({
+      type: "send_agent_message_request",
+      requestId: "req-turn-review",
+      agentId: "agent-1",
+      text: "Please address this comment",
+      attachments: [
+        {
+          type: "review",
+          mimeType: "application/paseo-review",
+          cwd: "/tmp/repo",
+          mode: "uncommitted",
+          compareMode: "turn",
+          comments: [],
+        },
+      ],
+    });
+
+    expect(parsed.attachments[0]).toMatchObject({ compareMode: "turn" });
+  });
+
   it("drops malformed review attachments while keeping valid attachments", () => {
     const parsed = SendAgentMessageRequestSchema.parse({
       type: "send_agent_message_request",

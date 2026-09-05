@@ -1,10 +1,18 @@
 import { execFileSync } from "node:child_process";
-import { readFile, unlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { type Locator, type Page } from "@playwright/test";
+import {
+  ServerInfoStatusPayloadSchema,
+  WSInboundMessageSchema,
+  WSOutboundMessageSchema,
+  type WSInboundMessage,
+  type WSOutboundMessage,
+} from "@getpaseo/protocol/messages";
 import { buildHostWorkspaceRoute, buildSettingsSectionRoute } from "../../src/utils/host-routes";
 import { test, expect } from "../support/fixtures";
 import { daemonWsRoutePattern } from "../support/helpers/daemon-port";
+import { openAgentRoute, seedMockAgentWorkspace } from "../support/helpers/mock-agent";
 import { getServerId } from "../support/helpers/server-id";
 import { connectSeedClient } from "../support/helpers/seed-client";
 import { createTempGitRepo } from "../support/helpers/workspace";
@@ -33,8 +41,22 @@ interface CleanupTask {
 const cleanupTasks: CleanupTask[] = [];
 const APP_SETTINGS_KEY = "@paseo:app-settings";
 
+function parseInboundEnvelope(message: string): WSInboundMessage | null {
+  const parsed = WSInboundMessageSchema.safeParse(JSON.parse(message));
+  return parsed.success ? parsed.data : null;
+}
+
+function parseOutboundEnvelope(message: string): WSOutboundMessage | null {
+  const parsed = WSOutboundMessageSchema.safeParse(JSON.parse(message));
+  return parsed.success ? parsed.data : null;
+}
+
 function changesTree(page: Page) {
   return page.getByTestId("changes-file-tree").filter({ visible: true });
+}
+
+function diffHeaderForPath(panel: Locator, filePath: string): Locator {
+  return panel.locator(`[data-diff-header-path="${filePath}"]`).getByTestId(/^diff-file-\d+$/);
 }
 
 async function readFileIfPresent(filePath: string): Promise<string | null> {
@@ -53,10 +75,11 @@ async function failNextDiscardRequest(page: Page): Promise<void> {
     const serverSocket = browserSocket.connectToServer();
     browserSocket.onMessage((message) => {
       if (typeof message === "string") {
-        const envelope = JSON.parse(message) as {
-          message?: { type?: string; cwd?: string; requestId?: string };
-        };
-        if (envelope.message?.type === "checkout.discard_changes.request") {
+        const envelope = parseInboundEnvelope(message);
+        if (
+          envelope?.type === "session" &&
+          envelope.message.type === "checkout.discard_changes.request"
+        ) {
           browserSocket.send(
             JSON.stringify({
               type: "session",
@@ -78,6 +101,301 @@ async function failNextDiscardRequest(page: Page): Promise<void> {
     });
     serverSocket.onMessage((message) => browserSocket.send(message));
   });
+}
+
+async function hideCheckoutCheckpoints(page: Page): Promise<void> {
+  await page.routeWebSocket(daemonWsRoutePattern(), (browserSocket) => {
+    const serverSocket = browserSocket.connectToServer();
+    browserSocket.onMessage((message) => serverSocket.send(message));
+    serverSocket.onMessage((message) => {
+      if (typeof message !== "string") {
+        browserSocket.send(message);
+        return;
+      }
+      const envelope = parseOutboundEnvelope(message);
+      if (envelope?.type === "session" && envelope.message.type === "status") {
+        const serverInfo = ServerInfoStatusPayloadSchema.safeParse(envelope.message.payload);
+        if (serverInfo.success) {
+          serverInfo.data.features = {
+            ...serverInfo.data.features,
+            checkoutCheckpoints: false,
+          };
+          envelope.message.payload = serverInfo.data;
+        }
+      }
+      browserSocket.send(envelope ? JSON.stringify(envelope) : message);
+    });
+  });
+}
+
+async function hideTurnDiffs(page: Page): Promise<void> {
+  await page.routeWebSocket(daemonWsRoutePattern(), (browserSocket) => {
+    const serverSocket = browserSocket.connectToServer();
+    browserSocket.onMessage((message) => serverSocket.send(message));
+    serverSocket.onMessage((message) => {
+      if (typeof message !== "string") {
+        browserSocket.send(message);
+        return;
+      }
+      const envelope = parseOutboundEnvelope(message);
+      if (envelope?.type === "session" && envelope.message.type === "status") {
+        const serverInfo = ServerInfoStatusPayloadSchema.safeParse(envelope.message.payload);
+        if (serverInfo.success) {
+          delete serverInfo.data.features?.turnDiffs;
+          envelope.message.payload = serverInfo.data;
+        }
+      }
+      browserSocket.send(envelope ? JSON.stringify(envelope) : message);
+    });
+  });
+}
+
+interface TurnDiffResponseOverride {
+  checkpointCreateErrorMessage?: string;
+  diffTooLarge?: boolean;
+  errorMessage?: string;
+  turnState?: string;
+}
+
+async function overrideTurnDiffResponse(
+  page: Page,
+  responseOverride: TurnDiffResponseOverride,
+): Promise<void> {
+  const turnSubscriptionIds = new Set<string>();
+  let checkpointCreateFailed = false;
+  await page.routeWebSocket(daemonWsRoutePattern(), (browserSocket) => {
+    const serverSocket = browserSocket.connectToServer();
+    browserSocket.onMessage((message) => {
+      if (typeof message === "string") {
+        const checkpointRequest = isCheckpointCreateRequest(message);
+        if (
+          checkpointRequest &&
+          responseOverride.checkpointCreateErrorMessage &&
+          !checkpointCreateFailed
+        ) {
+          checkpointCreateFailed = true;
+          browserSocket.send(
+            JSON.stringify({
+              type: "session",
+              message: {
+                type: "checkout.checkpoint.create.response",
+                payload: {
+                  cwd: checkpointRequest.cwd,
+                  treeOid: null,
+                  capturedAt: null,
+                  error: {
+                    code: "UNKNOWN",
+                    message: responseOverride.checkpointCreateErrorMessage,
+                  },
+                  requestId: checkpointRequest.requestId,
+                },
+              },
+            }),
+          );
+          return;
+        }
+        const envelope = parseInboundEnvelope(message);
+        const request = envelope?.type === "session" ? envelope.message : null;
+        if (
+          request?.type === "subscribe_checkout_diff_request" &&
+          request.compare?.mode === "turn" &&
+          request.subscriptionId
+        ) {
+          turnSubscriptionIds.add(request.subscriptionId);
+        }
+      }
+      serverSocket.send(message);
+    });
+    serverSocket.onMessage((message) => {
+      if (typeof message !== "string") {
+        browserSocket.send(message);
+        return;
+      }
+      const envelope = parseOutboundEnvelope(message);
+      const response = envelope?.type === "session" ? envelope.message : null;
+      if (
+        response?.type === "subscribe_checkout_diff_response" ||
+        response?.type === "checkout_diff_update"
+      ) {
+        const subscriptionId = response.payload.subscriptionId;
+        if (turnSubscriptionIds.has(subscriptionId)) {
+          const payload = response.payload;
+          payload.files = [];
+          payload.error = responseOverride.errorMessage
+            ? { code: "UNKNOWN", message: responseOverride.errorMessage }
+            : null;
+          if (responseOverride.diffTooLarge === undefined) {
+            delete payload.diffTooLarge;
+          } else {
+            payload.diffTooLarge = responseOverride.diffTooLarge;
+          }
+          if (responseOverride.turnState === undefined) {
+            delete payload.turnState;
+          } else {
+            payload.turnState = responseOverride.turnState;
+          }
+        }
+      }
+      browserSocket.send(envelope ? JSON.stringify(envelope) : message);
+    });
+  });
+}
+
+function isCheckpointCreateRequest(message: string): {
+  cwd?: string;
+  requestId?: string;
+} | null {
+  const envelope = parseInboundEnvelope(message);
+  if (
+    envelope?.type !== "session" ||
+    envelope.message.type !== "checkout.checkpoint.create.request"
+  ) {
+    return null;
+  }
+  return { cwd: envelope.message.cwd, requestId: envelope.message.requestId };
+}
+
+function isCheckpointClearRequest(message: string): {
+  cwd: string;
+  requestId: string;
+} | null {
+  const envelope = parseInboundEnvelope(message);
+  if (
+    envelope?.type !== "session" ||
+    envelope.message.type !== "checkout.checkpoint.clear.request"
+  ) {
+    return null;
+  }
+  return { cwd: envelope.message.cwd, requestId: envelope.message.requestId };
+}
+
+async function failNextCheckpointCreateRequest(page: Page): Promise<void> {
+  let failed = false;
+  await page.routeWebSocket(daemonWsRoutePattern(), (browserSocket) => {
+    const serverSocket = browserSocket.connectToServer();
+    browserSocket.onMessage((message) => {
+      if (typeof message === "string") {
+        const request = isCheckpointCreateRequest(message);
+        if (request && !failed) {
+          failed = true;
+          browserSocket.send(
+            JSON.stringify({
+              type: "session",
+              message: {
+                type: "checkout.checkpoint.create.response",
+                payload: {
+                  cwd: request.cwd,
+                  treeOid: null,
+                  capturedAt: null,
+                  error: { code: "UNKNOWN", message: "Couldn't set baseline." },
+                  requestId: request.requestId,
+                },
+              },
+            }),
+          );
+          return;
+        }
+      }
+      serverSocket.send(message);
+    });
+    serverSocket.onMessage((message) => browserSocket.send(message));
+  });
+}
+
+async function holdNextCheckpointCreateRequest(page: Page): Promise<{ release: () => void }> {
+  let releaseHeld: (() => void) | undefined;
+  const held = new Promise<void>((resolve) => {
+    releaseHeld = resolve;
+  });
+  await page.routeWebSocket(daemonWsRoutePattern(), (browserSocket) => {
+    const serverSocket = browserSocket.connectToServer();
+    browserSocket.onMessage((message) => {
+      if (typeof message === "string" && isCheckpointCreateRequest(message)) {
+        void held.then(() => serverSocket.send(message));
+        return;
+      }
+      serverSocket.send(message);
+    });
+    serverSocket.onMessage((message) => browserSocket.send(message));
+  });
+  return {
+    release: () => {
+      releaseHeld?.();
+    },
+  };
+}
+
+async function failNextCheckpointClearRequest(page: Page): Promise<void> {
+  let failed = false;
+  await page.routeWebSocket(daemonWsRoutePattern(), (browserSocket) => {
+    const serverSocket = browserSocket.connectToServer();
+    browserSocket.onMessage((message) => {
+      if (typeof message === "string") {
+        const request = isCheckpointClearRequest(message);
+        if (request && !failed) {
+          failed = true;
+          browserSocket.send(
+            JSON.stringify({
+              type: "session",
+              message: {
+                type: "checkout.checkpoint.clear.response",
+                payload: {
+                  cwd: request.cwd,
+                  success: false,
+                  error: { code: "UNKNOWN", message: "Couldn't clear baseline." },
+                  requestId: request.requestId,
+                },
+              },
+            }),
+          );
+          return;
+        }
+      }
+      serverSocket.send(message);
+    });
+    serverSocket.onMessage((message) => browserSocket.send(message));
+  });
+}
+
+async function holdNextCheckpointClearRequest(page: Page): Promise<{ release: () => void }> {
+  let releaseHeld: (() => void) | undefined;
+  const held = new Promise<void>((resolve) => {
+    releaseHeld = resolve;
+  });
+  await page.routeWebSocket(daemonWsRoutePattern(), (browserSocket) => {
+    const serverSocket = browserSocket.connectToServer();
+    browserSocket.onMessage((message) => {
+      if (typeof message === "string" && isCheckpointClearRequest(message)) {
+        void held.then(() => serverSocket.send(message));
+        return;
+      }
+      serverSocket.send(message);
+    });
+    serverSocket.onMessage((message) => browserSocket.send(message));
+  });
+  return {
+    release: () => {
+      releaseHeld?.();
+    },
+  };
+}
+
+async function openChangesOptionsMenu(page: Page): Promise<void> {
+  const panel = page.getByTestId("working-diff-panel").filter({ visible: true });
+  const menuButton = panel.getByRole("button", { name: "Diff options" });
+  if ((await menuButton.getAttribute("aria-expanded")) !== "true") {
+    await menuButton.click();
+  }
+}
+
+async function setChangesBaseline(page: Page): Promise<void> {
+  await openChangesOptionsMenu(page);
+  await page.getByTestId("changes-set-baseline").click();
+}
+
+async function clearChangesBaseline(page: Page): Promise<void> {
+  await openChangesOptionsMenu(page);
+  await page.getByTestId("changes-clear-baseline").click();
 }
 
 const CHANGES_PREFERENCES_KEY = "@paseo:changes-preferences";
@@ -261,12 +579,12 @@ test.afterEach(async () => {
 test("Changes opens the populated committed comparison for a clean checkout", async ({ page }) => {
   const workspace = await createWorkspaceWithCommittedDiff();
 
-  await openWorkspaceChangesSurface(page, workspace);
+  await openWorkspaceChangesSurface(page, workspace, 90_000);
 
   const panel = page.getByTestId("working-diff-panel").filter({ visible: true });
   const tree = page.getByTestId("changes-tree-panel").filter({ visible: true });
   await expect(tree.getByTestId("changes-diff-status-trigger")).toContainText("Committed");
-  await expect(panel.getByText("committed-only.ts", { exact: true })).toBeVisible();
+  await expect(panel.getByTestId("diff-file-0")).toHaveAccessibleName("committed-only.ts, +1, -0");
 });
 
 test("Changes expires a manual comparison when checkout dirtiness changes", async ({ page }) => {
@@ -302,17 +620,33 @@ test("an empty Changes comparison links to the populated comparison", async ({ p
   const mode = tree.getByTestId("changes-diff-status-trigger");
   await mode.click();
   await page.getByTestId("changes-diff-mode-committed").click();
-  await expect(panel.getByText("committed-only.ts", { exact: true })).toBeVisible();
+  await expect(panel.getByTestId("diff-file-0")).toHaveAccessibleName("committed-only.ts, +1, -0");
 
   await mode.click();
   await page.getByTestId("changes-diff-mode-uncommitted").click();
 
   await expect(tree.getByText("No uncommitted changes", { exact: true })).toBeVisible();
+  await expect(panel.getByText("No uncommitted changes", { exact: true })).toBeVisible();
   const seeCommitted = tree.getByRole("button", { name: "See committed changes" });
   await expect(seeCommitted).toBeVisible();
   await seeCommitted.click();
   await expect(mode).toContainText("Committed");
-  await expect(panel.getByText("committed-only.ts", { exact: true })).toBeVisible();
+  await expect(panel.getByTestId("diff-file-0")).toHaveAccessibleName("committed-only.ts, +1, -0");
+});
+
+test("Changes comparison controls the working diff and tree selection focuses its file", async ({
+  page,
+}) => {
+  const workspace = await createWorkspaceWithScrollableComparisons();
+  await openWorkspaceChangesSurface(page, workspace);
+
+  await selectChangesComparison(page, "Committed");
+  await expectWorkingComparisonFiles(page, "committed");
+  await selectChangedFileAndExpectFocused(page, "committed/50-target.ts");
+
+  await selectChangesComparison(page, "Uncommitted");
+  await expectWorkingComparisonFiles(page, "uncommitted");
+  await selectChangedFileAndExpectFocused(page, "uncommitted/50-target.ts");
 });
 
 test("changes file actions open below the right-click without a reserved kebab", async ({
@@ -322,9 +656,8 @@ test("changes file actions open below the right-click without a reserved kebab",
   await useUnwrappedDiffLines(page);
   await openWorkspaceChanges(page, workspace);
 
-  await expect(page.getByTestId("diff-file-1")).toContainText("zz-deleted.ts");
-  const deletedFileName = page.getByTestId("diff-file-1-name");
-  await expect(deletedFileName).toHaveCSS("user-select", "none");
+  const deletedFileName = page.getByTestId("diff-file-1");
+  await expect(deletedFileName).toHaveAccessibleName(/zz-deleted\.ts/);
   await deletedFileName.dblclick();
   expect(await page.evaluate(() => window.getSelection()?.toString() ?? "")).toBe("");
   await expect(page.getByTestId(/diff-file-\d+-actions/)).toHaveCount(0);
@@ -378,49 +711,116 @@ test("every interactive file header has the same hover feedback", async ({ page 
 
   const first = page.getByTestId("diff-file-0-toggle");
   const second = page.getByTestId("diff-file-1-toggle");
-  const normalBackground = await first.evaluate(
-    (element) => getComputedStyle(element.parentElement!).backgroundColor,
-  );
-  await expect
-    .poll(() =>
-      first.evaluate((element) => getComputedStyle(element.parentElement!).borderTopWidth),
-    )
-    .toBe("0px");
+  const firstCanvas = page.getByTestId("git-diff-sticky-header-0");
+  const secondCanvas = page.getByTestId("git-diff-sticky-header-1");
+  const normalBackground = await headerCanvasPixel(firstCanvas, first, 10);
 
   await first.hover();
-  const hoverBackground = await first.evaluate(
-    (element) => getComputedStyle(element).backgroundColor,
-  );
-  expect(hoverBackground).not.toBe(normalBackground);
+  await expect.poll(() => headerCanvasPixel(firstCanvas, first, 10)).not.toBe(normalBackground);
+  const hoverBackground = await headerCanvasPixel(firstCanvas, first, 10);
 
   await first.click();
   await page.mouse.move(0, 0);
   await expect(first).toHaveAttribute("aria-expanded", "false");
-  await expect
-    .poll(() =>
-      first.evaluate((element) => getComputedStyle(element.parentElement!).backgroundColor),
-    )
-    .toBe(normalBackground);
-  const [sharedBorder, secondTopBorderWidth] = await Promise.all([
-    first.evaluate((element) => getComputedStyle(element.parentElement!).borderBottomColor),
-    second.evaluate((element) => getComputedStyle(element.parentElement!).borderTopWidth),
-  ]);
-  expect(sharedBorder).not.toBe("rgba(0, 0, 0, 0)");
-  expect(secondTopBorderWidth).toBe("0px");
+  await expect.poll(() => headerCanvasPixel(firstCanvas, first, 10)).toBe(normalBackground);
 
   await first.hover();
-  await expect
-    .poll(() => first.evaluate((element) => getComputedStyle(element).backgroundColor))
-    .toBe(hoverBackground);
+  await expect.poll(() => headerCanvasPixel(firstCanvas, first, 10)).toBe(hoverBackground);
   await second.hover();
+  await expect.poll(() => headerCanvasPixel(firstCanvas, first, 10)).toBe(normalBackground);
+  await expect.poll(() => headerCanvasPixel(secondCanvas, second, 10)).toBe(hoverBackground);
+});
+
+test("horizontal body scrolling never moves or repaints the canvas header", async ({ page }) => {
+  const wideLine = `export const wide = "${"wide".repeat(160)}";`;
+  const workspace = await createWorkspaceWithExactSelectionDiff(wideLine);
+  await useUnwrappedDiffLines(page);
+  await openSelectionWorkspaceChanges(page, workspace);
+
+  const headerCanvas = page.getByTestId("git-diff-canvas");
+  const header = page.getByTestId("diff-file-0-toggle");
+  const beforePixel = await headerCanvasPixel(headerCanvas, header, 10);
+  const beforeBounds = await header.boundingBox();
+
+  await horizontallyScrollFirstFile(page, 320);
+  await page.waitForTimeout(50);
+
+  expect(await headerCanvasPixel(headerCanvas, header, 10)).toBe(beforePixel);
+  expect(await header.boundingBox()).toEqual(beforeBounds);
+});
+
+test("in-flow file headers move with the diff document", async ({ page }) => {
+  const workspace = await createWorkspaceWithStickyTransitionDiff();
+  await useUnwrappedDiffLines(page);
+  await openWorkspaceChangesSurface(page, workspace);
+
+  const motion = await measureInFlowHeaderMotion(page);
+
+  expect(motion).toEqual({ headerSurface: -120, shell: -120 });
+});
+
+test("the outgoing sticky header hands off without a gap or overlap", async ({
+  page,
+}, testInfo) => {
+  const workspace = await createWorkspaceWithStickyTransitionDiff();
+  await useUnwrappedDiffLines(page);
+  await openWorkspaceChangesSurface(page, workspace);
+
+  const scroller = page.getByTestId("git-diff-scroll");
+  const first = page.getByTestId("diff-file-0-toggle");
+  const second = page.getByTestId("diff-file-1-toggle");
+  const secondTop = await second.evaluate((element) => {
+    const scrollElement = element.closest<HTMLElement>('[data-testid="git-diff-scroll"]');
+    if (!scrollElement) return Number.NaN;
+    return (
+      scrollElement.scrollTop +
+      element.getBoundingClientRect().top -
+      scrollElement.getBoundingClientRect().top
+    );
+  });
+  expect(secondTop).toBeGreaterThan(30);
+  await scroller.evaluate((element, scrollTop) => {
+    element.scrollTop = scrollTop;
+    element.dispatchEvent(new Event("scroll", { bubbles: false }));
+  }, secondTop - 15);
+  await expect(first).toBeAttached();
+  await expect(second).toBeAttached();
+
+  const [scrollBounds, firstBounds, secondBounds] = await Promise.all([
+    scroller.boundingBox(),
+    first.boundingBox(),
+    second.boundingBox(),
+  ]);
+  if (!scrollBounds || !firstBounds || !secondBounds) {
+    throw new Error("Sticky transition geometry is unavailable");
+  }
+  expect(firstBounds.y - scrollBounds.y).toBeCloseTo(-15, 0);
+  expect(secondBounds.y - scrollBounds.y).toBeCloseTo(15, 0);
+  const transitionHits = await scroller.evaluate((element) => {
+    const bounds = element.getBoundingClientRect();
+    return [14, 16].map(
+      (y) =>
+        document
+          .elementFromPoint(bounds.left + bounds.width / 2, bounds.top + y)
+          ?.closest<HTMLElement>("[data-diff-header]")?.dataset.diffHeaderPath ?? null,
+    );
+  });
+  expect(transitionHits).toEqual(["src/first.ts", "src/second.ts"]);
+  await testInfo.attach("canvas-header-sticky-handoff", {
+    body: await page.getByTestId("git-diff-canvas-root").screenshot(),
+    contentType: "image/png",
+  });
+
+  await scroller.evaluate((element, scrollTop) => {
+    element.scrollTop = scrollTop;
+    element.dispatchEvent(new Event("scroll", { bubbles: false }));
+  }, secondTop);
   await expect
-    .poll(() =>
-      first.evaluate((element) => getComputedStyle(element.parentElement!).backgroundColor),
-    )
-    .toBe(normalBackground);
-  await expect
-    .poll(() => second.evaluate((element) => getComputedStyle(element).backgroundColor))
-    .toBe(hoverBackground);
+    .poll(async () => {
+      const bounds = await second.boundingBox();
+      return bounds ? bounds.y - scrollBounds.y : Number.NaN;
+    })
+    .toBeCloseTo(0, 0);
 });
 
 test("changes context menus duplicate files and folders", async ({ page }) => {
@@ -475,7 +875,8 @@ test("the scrolling diff lists files in changes tree order", async ({ page }) =>
 
   const tree = changesTree(page);
   const treeNames = tree.locator('[data-testid^="diff-tree-file-"][data-testid$="-name"]');
-  const diffNames = page.locator('[data-testid^="diff-file-"][data-testid$="-name"]');
+  const panel = page.getByTestId("working-diff-panel").filter({ visible: true });
+  const diffHeaders = panel.getByTestId(/^diff-file-\d+$/);
 
   // Directories sort before files at every level, so the root note lands last
   // even though "a-root-note.txt" compares below "src/..." as a whole string.
@@ -485,9 +886,17 @@ test("the scrolling diff lists files in changes tree order", async ({ page }) =>
   // descendants of a collapsed folder, which would make the tree a subsequence
   // of the diff rather than a match, and mask a real ordering difference.
   await expect(treeNames).toHaveCount(expected.length);
-  await expect(diffNames).toHaveCount(expected.length);
+  await expect(diffHeaders).toHaveCount(expected.length);
   await expect(treeNames).toHaveText(expected);
-  await expect(diffNames).toHaveText(expected);
+  const expectedHeaderNames = [
+    "src/zz-folder/nested/changed.ts, +1, -1",
+    "src/zz-folder/root.ts, +1, -1",
+    "src/use-mounted-tab-set.ts, +37, -1",
+    "a-root-note.txt, +1, -0",
+  ];
+  for (const [index, accessibleName] of expectedHeaderNames.entries()) {
+    await expect(diffHeaders.nth(index)).toHaveAccessibleName(accessibleName);
+  }
 });
 
 test("changes context menu recursively collapses descendant folders", async ({ page }) => {
@@ -586,9 +995,10 @@ test("discarding a staged rename restores its source path", async ({ page }) => 
   await useUnwrappedDiffLines(page);
   await openWorkspaceChanges(page, workspace);
 
-  const renamedToggle = page
-    .getByTestId(/^diff-file-\d+-toggle$/)
-    .filter({ hasText: "zz-renamed.ts" });
+  const panel = page.getByTestId("working-diff-panel").filter({ visible: true });
+  const renamedHeader = diffHeaderForPath(panel, "src/zz-renamed.ts");
+  await expect(renamedHeader).toHaveAccessibleName("src/zz-renamed.ts, +1, -0");
+  const renamedToggle = renamedHeader.getByTestId(/^diff-file-\d+-toggle$/);
   const toggleTestId = await renamedToggle.getAttribute("data-testid");
   expect(toggleTestId).not.toBeNull();
   const rowTestId = toggleTestId!.slice(0, -"-toggle".length);
@@ -615,9 +1025,10 @@ test("discarding an untracked file removes it from the working tree", async ({ p
   await useUnwrappedDiffLines(page);
   await openWorkspaceChanges(page, workspace);
 
-  const untrackedToggle = page
-    .getByTestId(/^diff-file-\d+-toggle$/)
-    .filter({ hasText: "zz-untracked.txt" });
+  const panel = page.getByTestId("working-diff-panel").filter({ visible: true });
+  const untrackedHeader = diffHeaderForPath(panel, "zz-untracked.txt");
+  await expect(untrackedHeader).toHaveAccessibleName("zz-untracked.txt, +1, -0");
+  const untrackedToggle = untrackedHeader.getByTestId(/^diff-file-\d+-toggle$/);
   const toggleTestId = await untrackedToggle.getAttribute("data-testid");
   expect(toggleTestId).not.toBeNull();
   const rowTestId = toggleTestId!.slice(0, -"-toggle".length);
@@ -676,8 +1087,12 @@ test("Changes keeps review navigation and controls inside its workspace tab", as
   await expect(visiblePanel.getByTestId("changes-diff-status-trigger")).toHaveCount(0);
   await expect(visiblePanel.getByTestId("changes-selected-diff-stat")).toHaveCount(0);
   await expect(visiblePanel.getByTestId("changes-header")).toHaveCount(1);
-  await expect(visiblePanel.getByText("use-mounted-tab-set.ts", { exact: true })).toBeVisible();
-  await expect(visiblePanel).toContainText("zz-deleted.ts");
+  await expect(diffHeaderForPath(visiblePanel, "src/use-mounted-tab-set.ts")).toHaveAccessibleName(
+    "src/use-mounted-tab-set.ts, +37, -1",
+  );
+  await expect(diffHeaderForPath(visiblePanel, "src/zz-deleted.ts")).toHaveAccessibleName(
+    "src/zz-deleted.ts, +0, -1",
+  );
   await expect(visiblePanel.getByTestId("changes-primary-cta")).toHaveCount(0);
   await expect(page.getByTestId("changes-primary-cta")).toHaveCount(1);
   await expect(page.getByTestId("changes-primary-cta")).toContainText("Commit");
@@ -712,16 +1127,18 @@ test("Changes keeps review navigation and controls inside its workspace tab", as
   await expect(page.getByTestId(/^workspace-working-diff-close-/)).toHaveCount(1);
 
   await writeFile(path.join(workspace.repoPath, "src/use-mounted-tab-set.ts"), BEFORE);
-  await expect(visiblePanel.getByText("use-mounted-tab-set.ts", { exact: true })).toHaveCount(0, {
-    timeout: 30_000,
-  });
-  await expect(visiblePanel).toContainText("zz-deleted.ts");
+  await expect(
+    visiblePanel.locator('[data-diff-header-path="src/use-mounted-tab-set.ts"]'),
+  ).toHaveCount(0, { timeout: 30_000 });
+  await expect(visiblePanel.locator('[data-diff-header-path="src/zz-deleted.ts"]')).toBeVisible();
   await writeFile(path.join(workspace.repoPath, "src/use-mounted-tab-set.ts"), AFTER);
-  await expect(visiblePanel.getByText("use-mounted-tab-set.ts", { exact: true })).toBeVisible({
-    timeout: 30_000,
-  });
-  await expect(visiblePanel.getByText("zz-deleted.ts", { exact: true })).toBeVisible();
-  await expect(visiblePanel.getByRole("img", { name: "Deleted" })).toBeVisible();
+  await expect(diffHeaderForPath(visiblePanel, "src/use-mounted-tab-set.ts")).toHaveAccessibleName(
+    "src/use-mounted-tab-set.ts, +37, -1",
+    { timeout: 30_000 },
+  );
+  await expect(diffHeaderForPath(visiblePanel, "src/zz-deleted.ts")).toHaveAccessibleName(
+    "src/zz-deleted.ts, +0, -1",
+  );
 });
 
 test("compact Changes keeps its actions compact and menu-only", async ({ page }) => {
@@ -906,6 +1323,32 @@ test("canvas diff creates, edits, and deletes an inline review without DOM code 
   await expect(page.locator('[data-testid^="diff-code-row-"]')).toHaveCount(0);
 });
 
+test("Since baseline accepts inline review comments", async ({ page }) => {
+  const workspace = await createWorkspaceWithMountedTabDiff();
+  await useUnwrappedDiffLines(page);
+  await openWorkspaceChanges(page, workspace);
+  await setChangesBaseline(page);
+  const panel = page.getByTestId("working-diff-panel").filter({ visible: true });
+  await expect(panel.getByTestId("changes-diff-status-trigger")).toContainText("Since baseline");
+  await expect(panel.getByText("No changes since baseline", { exact: true })).toBeVisible();
+  await page.keyboard.press("Escape");
+
+  await writeFile(
+    path.join(workspace.repoPath, "src/use-mounted-tab-set.ts"),
+    AFTER.replace(
+      'import { useLayoutEffect, useMemo, useRef, useState } from "react";',
+      'import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";',
+    ),
+  );
+  await expect(panel.getByText("use-mounted-tab-set.ts", { exact: true })).toBeVisible({
+    timeout: 30_000,
+  });
+  await expect(panel.getByTestId("diff-file-0-body")).toBeVisible();
+
+  await startReviewOnFirstChangedLine(page);
+  await saveInlineReview(page, "Keep this baseline change focused");
+});
+
 test("autofocusing an inline review keeps the Changes tab focused", async ({ page }) => {
   const workspace = await createWorkspaceWithMountedTabDiff();
   await useUnwrappedDiffLines(page);
@@ -921,6 +1364,16 @@ test("autofocusing an inline review keeps the Changes tab focused", async ({ pag
   await expect
     .poll(() => changesTab.evaluate((element) => getComputedStyle(element).backgroundColor))
     .toBe(focusedBackground);
+});
+
+test("inline reviews keep the browser text context menu", async ({ page }) => {
+  const workspace = await createWorkspaceWithMountedTabDiff();
+  await useUnwrappedDiffLines(page);
+  await openWorkspaceChanges(page, workspace);
+
+  await startReviewOnFirstChangedLine(page);
+  await page.getByTestId("inline-review-editor-input").click({ button: "right" });
+  await expect(page.getByTestId("diff-source-context-menu")).toHaveCount(0);
 });
 
 test("split canvas creates a review on the changed side and keeps it in that column", async ({
@@ -980,6 +1433,29 @@ test("canvas diff uses the overlay scrollbar and its thumb controls vertical scr
   await expect.poll(() => scroller.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
 });
 
+test("canvas headers keep a many-file diff bounded while scrolling end to end", async ({
+  page,
+}) => {
+  test.setTimeout(180_000);
+  const workspace = await createWorkspaceWithManyTinyDiffs(2_000);
+  await useUnwrappedDiffLines(page);
+  await openWorkspaceChangesSurface(page, workspace, 90_000);
+
+  const root = page.getByTestId("git-diff-canvas-root");
+  const scroller = page.getByTestId("git-diff-scroll");
+  await expect(root.locator('[data-testid^="git-diff-sticky-header-"]')).toHaveCount(2);
+  await expect.poll(() => root.locator('[data-diff-header="true"]').count()).toBeLessThan(120);
+
+  await scroller.evaluate((element) => {
+    element.scrollTop = element.scrollHeight - element.clientHeight;
+    element.dispatchEvent(new Event("scroll", { bubbles: false }));
+  });
+
+  await expect(page.getByTestId("diff-file-1999")).toBeVisible();
+  await expect.poll(() => root.locator('[data-diff-header="true"]').count()).toBeLessThan(120);
+  await expect(root.locator('[data-testid^="git-diff-sticky-header-"]')).toHaveCount(2);
+});
+
 test("the whole reviewable row reveals the gutter affordance and uses a text cursor", async ({
   page,
 }) => {
@@ -1021,6 +1497,33 @@ test("canvas diff copies a dragged character selection without opening a review"
 
   await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe("CDEFGH");
   await expect(page.getByTestId("inline-review-editor")).toHaveCount(0);
+});
+
+test("canvas diff context menu copies selections and source lines", async ({ context, page }) => {
+  const workspace = await createWorkspaceWithExactSelectionDiff("ABCDEFGHIJ");
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await useUnwrappedDiffLines(page);
+  await openSelectionWorkspaceChanges(page, workspace);
+
+  await dragExactAddedText(page, { startOffset: 2, endOffset: 8 });
+  await rightClickFirstChangedLine(page);
+  await page.getByTestId("diff-source-copy-selection").click();
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe("CDEFGH");
+
+  await rightClickFirstChangedLine(page);
+  await page.getByTestId("diff-source-copy-line").click();
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe("ABCDEFGHIJ");
+});
+
+test("canvas diff clears a selection when collapsing an earlier file", async ({ page }) => {
+  const workspace = await createWorkspaceWithTwoSelectionDiffs();
+  await useUnwrappedDiffLines(page);
+  await openWorkspaceChanges(page, workspace);
+
+  await dragExactAddedText(page, { startOffset: 2, endOffset: 8 }, 1);
+  await page.getByTestId("diff-file-0-toggle").click();
+  await rightClickFirstChangedLine(page, 1);
+  await expect(page.getByTestId("diff-source-copy-selection")).toBeDisabled();
 });
 
 test("clicking the canvas dismisses a selection without opening a review", async ({ page }) => {
@@ -1158,6 +1661,326 @@ test("collapsing and expanding restores the real horizontal scroll offset", asyn
       page.getByTestId("diff-file-0-horizontal-scroll").evaluate((element) => element.scrollLeft),
     )
     .toBe(retainedOffset);
+});
+
+test("Changes hides since-baseline controls when checkoutCheckpoints is off", async ({ page }) => {
+  const workspace = await createWorkspaceWithCommittedDiff();
+  await hideCheckoutCheckpoints(page);
+  await openWorkspaceChangesSurface(page, workspace);
+
+  const panel = page.getByTestId("working-diff-panel").filter({ visible: true });
+  await panel.getByTestId("changes-diff-status-trigger").click();
+  await expect(page.getByTestId("changes-diff-mode-checkpoint")).toHaveCount(0);
+  await page.keyboard.press("Escape");
+
+  await openChangesOptionsMenu(page);
+  await expect(page.getByTestId("changes-set-baseline")).toHaveCount(0);
+});
+
+test("Changes disables Since baseline until a baseline exists", async ({ page }) => {
+  const workspace = await createWorkspaceWithCommittedDiff();
+  await openWorkspaceChangesSurface(page, workspace);
+
+  const panel = page.getByTestId("working-diff-panel").filter({ visible: true });
+  await panel.getByTestId("changes-diff-status-trigger").click();
+  const checkpointItem = page.getByTestId("changes-diff-mode-checkpoint");
+  await expect(checkpointItem).toBeVisible();
+  await expect(checkpointItem).toBeDisabled();
+  await expect(checkpointItem).toContainText("Set a baseline from the overflow menu.");
+});
+
+test("Changes shows Setting baseline while the checkpoint RPC is in flight", async ({ page }) => {
+  const workspace = await createWorkspaceWithCommittedDiff();
+  const held = await holdNextCheckpointCreateRequest(page);
+  await openWorkspaceChangesSurface(page, workspace);
+
+  await setChangesBaseline(page);
+  await expect(page.getByTestId("changes-set-baseline")).toHaveText("Setting baseline…");
+  held.release();
+  await expect(page.getByTestId("changes-diff-status-trigger")).toContainText("Since baseline");
+});
+
+test("Changes switches to Since baseline after a successful set baseline", async ({ page }) => {
+  const workspace = await createWorkspaceWithCommittedDiff();
+  await openWorkspaceChangesSurface(page, workspace);
+
+  await setChangesBaseline(page);
+  await expect(
+    page
+      .getByTestId("working-diff-panel")
+      .filter({ visible: true })
+      .getByTestId("changes-diff-status-trigger"),
+  ).toContainText("Since baseline");
+});
+
+test("Changes clears a baseline and returns to the derived git mode", async ({ page }) => {
+  const workspace = await createWorkspaceWithCommittedDiff();
+  await openWorkspaceChangesSurface(page, workspace);
+
+  await setChangesBaseline(page);
+  await clearChangesBaseline(page);
+
+  const panel = page.getByTestId("working-diff-panel").filter({ visible: true });
+  await expect(panel.getByTestId("changes-diff-status-trigger")).toContainText("Committed");
+  await openChangesOptionsMenu(page);
+  await expect(page.getByTestId("changes-clear-baseline")).toHaveCount(0);
+});
+
+test("Changes shows Clearing baseline while the clear RPC is in flight", async ({ page }) => {
+  const workspace = await createWorkspaceWithCommittedDiff();
+  const held = await holdNextCheckpointClearRequest(page);
+  await openWorkspaceChangesSurface(page, workspace);
+
+  await setChangesBaseline(page);
+  await clearChangesBaseline(page);
+  await expect(page.getByTestId("changes-clear-baseline")).toHaveText("Clearing baseline…");
+  held.release();
+  await expect(
+    page
+      .getByTestId("working-diff-panel")
+      .filter({ visible: true })
+      .getByTestId("changes-diff-status-trigger"),
+  ).toContainText("Committed");
+});
+
+test("Changes retries a failed clear baseline from the in-panel error", async ({ page }) => {
+  const workspace = await createWorkspaceWithCommittedDiff();
+  await failNextCheckpointClearRequest(page);
+  await openWorkspaceChangesSurface(page, workspace);
+
+  await setChangesBaseline(page);
+  await clearChangesBaseline(page);
+  await page.keyboard.press("Escape");
+  const retryError = page.getByTestId("changes-retry-error");
+  await expect(retryError).toContainText("Couldn't clear baseline.");
+  await retryError.getByRole("button", { name: "Retry" }).click();
+  await expect(
+    page
+      .getByTestId("working-diff-panel")
+      .filter({ visible: true })
+      .getByTestId("changes-diff-status-trigger"),
+  ).toContainText("Committed");
+});
+
+test("Changes retries a failed set baseline from the in-panel error", async ({ page }) => {
+  const workspace = await createWorkspaceWithCommittedDiff();
+  await failNextCheckpointCreateRequest(page);
+  await openWorkspaceChangesSurface(page, workspace);
+
+  await setChangesBaseline(page);
+  await page.keyboard.press("Escape");
+  const retryError = page.getByTestId("changes-retry-error");
+  await expect(retryError).toContainText("Couldn't set baseline.");
+  await retryError.getByRole("button", { name: "Retry" }).click();
+  await expect(
+    page
+      .getByTestId("working-diff-panel")
+      .filter({ visible: true })
+      .getByTestId("changes-diff-status-trigger"),
+  ).toContainText("Since baseline");
+});
+
+test("Changes dismisses a failed clear baseline", async ({ page }) => {
+  const workspace = await createWorkspaceWithCommittedDiff();
+  await failNextCheckpointClearRequest(page);
+  await openWorkspaceChangesSurface(page, workspace);
+
+  await setChangesBaseline(page);
+  await clearChangesBaseline(page);
+  await page.keyboard.press("Escape");
+  const retryError = page.getByTestId("changes-retry-error");
+  await expect(retryError).toContainText("Couldn't clear baseline.");
+  await retryError.getByRole("button", { name: "Dismiss" }).click();
+  await expect(retryError).toHaveCount(0);
+});
+
+test("Changes dismisses a failed set baseline", async ({ page }) => {
+  const workspace = await createWorkspaceWithCommittedDiff();
+  await failNextCheckpointCreateRequest(page);
+  await openWorkspaceChangesSurface(page, workspace);
+
+  await setChangesBaseline(page);
+  await page.keyboard.press("Escape");
+  const retryError = page.getByTestId("changes-retry-error");
+  await expect(retryError).toContainText("Couldn't set baseline.");
+  await retryError.getByRole("button", { name: "Dismiss" }).click();
+  await expect(retryError).toHaveCount(0);
+});
+
+test("Changes clears a set-baseline failure when the compare mode changes", async ({ page }) => {
+  const workspace = await createWorkspaceWithCommittedDiff();
+  await failNextCheckpointCreateRequest(page);
+  await openWorkspaceChangesSurface(page, workspace);
+
+  await setChangesBaseline(page);
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("changes-retry-error")).toContainText("Couldn't set baseline.");
+
+  const panel = page.getByTestId("working-diff-panel").filter({ visible: true });
+  await panel.getByTestId("changes-diff-status-trigger").click();
+  await page.getByTestId("changes-diff-mode-uncommitted").click();
+  await expect(page.getByTestId("changes-retry-error")).toHaveCount(0);
+
+  await panel.getByTestId("changes-diff-status-trigger").click();
+  await page.getByTestId("changes-diff-mode-committed").click();
+  await expect(page.getByTestId("changes-retry-error")).toHaveCount(0);
+});
+
+test("Changes shows No changes since baseline when the checkpoint matches HEAD", async ({
+  page,
+}) => {
+  const workspace = await createWorkspaceWithCommittedDiff();
+  await openWorkspaceChangesSurface(page, workspace);
+
+  await setChangesBaseline(page);
+  const panel = page.getByTestId("working-diff-panel").filter({ visible: true });
+  await expect(panel.getByText("No changes since baseline", { exact: true })).toBeVisible();
+  await expect(panel.getByTestId("changes-empty-switch-mode")).toHaveCount(0);
+});
+
+test("Changes hides Latest turn when turnDiffs is absent", async ({ page }) => {
+  const workspace = await createWorkspaceWithCommittedDiff();
+  await hideTurnDiffs(page);
+  await openWorkspaceChangesSurface(page, workspace);
+
+  const panel = page.getByTestId("working-diff-panel").filter({ visible: true });
+  await panel.getByTestId("changes-diff-status-trigger").click();
+  await expect(page.getByTestId("changes-diff-mode-turn")).toHaveCount(0);
+});
+
+test("Changes disables Latest turn when no agent tab is focused", async ({ page }) => {
+  const workspace = await createWorkspaceWithCommittedDiff();
+  await openWorkspaceChangesSurface(page, workspace);
+
+  const panel = page.getByTestId("working-diff-panel").filter({ visible: true });
+  await panel.getByTestId("changes-diff-status-trigger").click();
+  const turnItem = page.getByTestId("changes-diff-mode-turn");
+  await expect(turnItem).toBeDisabled();
+  await expect(turnItem).toContainText("Focus an agent tab to see its latest turn.");
+});
+
+test("Changes selects Latest turn for the active main-pane agent", async ({ page }) => {
+  await openAgentChangesSurface(page);
+
+  const panel = page.getByTestId("working-diff-panel").filter({ visible: true });
+  const trigger = panel.getByTestId("changes-diff-status-trigger");
+  await trigger.click();
+  const turnItem = page.getByTestId("changes-diff-mode-turn");
+  await expect(turnItem).toBeEnabled();
+  await turnItem.click();
+  await expect(trigger).toContainText("Latest turn");
+  await expect(panel.getByText("No turns yet", { exact: true })).toBeVisible();
+  await expect(panel.getByTestId("changes-empty-switch-mode")).toBeVisible();
+});
+
+test("Changes keeps Latest turn available after the side panel takes focus", async ({ page }) => {
+  await openAgentChangesSurface(page);
+  await page.getByTestId("workspace-tab-working_diff").filter({ visible: true }).click();
+
+  const panel = page.getByTestId("working-diff-panel").filter({ visible: true });
+  const trigger = panel.getByTestId("changes-diff-status-trigger");
+  await trigger.click();
+  const turnItem = page.getByTestId("changes-diff-mode-turn");
+  await expect(turnItem).toBeEnabled();
+  await turnItem.click();
+  await expect(trigger).toContainText("Latest turn");
+});
+
+test("Changes shows the active Latest turn empty state", async ({ page }) => {
+  await overrideTurnDiffResponse(page, { turnState: "active" });
+  await openAgentChangesSurface(page);
+  await selectLatestTurn(page);
+
+  await expect(
+    page
+      .getByTestId("working-diff-panel")
+      .filter({ visible: true })
+      .getByText("No changes yet", { exact: true }),
+  ).toBeVisible();
+});
+
+test("Changes shows the completed Latest turn empty state", async ({ page }) => {
+  await overrideTurnDiffResponse(page, { turnState: "completed" });
+  await openAgentChangesSurface(page);
+  await selectLatestTurn(page);
+
+  await expect(
+    page
+      .getByTestId("working-diff-panel")
+      .filter({ visible: true })
+      .getByText("This turn didn't change files", { exact: true }),
+  ).toBeVisible();
+});
+
+test("Changes shows the whitespace-hidden empty state for an active Latest turn", async ({
+  page,
+}) => {
+  await overrideTurnDiffResponse(page, { turnState: "active" });
+  await openAgentChangesSurface(page);
+  await selectLatestTurn(page);
+  await openChangesOptionsMenu(page);
+  await page.getByTestId("changes-toggle-whitespace").click();
+
+  await expect(
+    page
+      .getByTestId("working-diff-panel")
+      .filter({ visible: true })
+      .getByText("No visible changes after hiding whitespace", { exact: true }),
+  ).toBeVisible();
+});
+
+test("Changes shows the whitespace-hidden empty state for a completed Latest turn", async ({
+  page,
+}) => {
+  await overrideTurnDiffResponse(page, { turnState: "completed" });
+  await openAgentChangesSurface(page);
+  await selectLatestTurn(page);
+  await openChangesOptionsMenu(page);
+  await page.getByTestId("changes-toggle-whitespace").click();
+
+  await expect(
+    page
+      .getByTestId("working-diff-panel")
+      .filter({ visible: true })
+      .getByText("No visible changes after hiding whitespace", { exact: true }),
+  ).toBeVisible();
+});
+
+test("Changes shows the large-diff state for Latest turn", async ({ page }) => {
+  await overrideTurnDiffResponse(page, { diffTooLarge: true, turnState: "completed" });
+  await openAgentChangesSurface(page);
+  await selectLatestTurn(page);
+
+  await expect(page.getByTestId("diff-too-large")).toBeVisible();
+});
+
+test("Changes shows a failed baseline action above the large-diff state", async ({ page }) => {
+  await overrideTurnDiffResponse(page, {
+    checkpointCreateErrorMessage: "Couldn't set baseline.",
+    diffTooLarge: true,
+    turnState: "completed",
+  });
+  await openAgentChangesSurface(page);
+  await selectLatestTurn(page);
+  await expect(page.getByTestId("diff-too-large")).toBeVisible();
+
+  await setChangesBaseline(page);
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("changes-retry-error")).toContainText("Couldn't set baseline.");
+  await expect(page.getByTestId("diff-too-large")).toHaveCount(0);
+});
+
+test("Changes shows a retry error when a turn diff is unavailable", async ({ page }) => {
+  await overrideTurnDiffResponse(page, {
+    errorMessage: "Injected turn capture failure",
+    turnState: "captureFailed",
+  });
+  await openAgentChangesSurface(page);
+  await selectLatestTurn(page);
+
+  const retryError = page.getByTestId("changes-retry-error");
+  await expect(retryError).toBeVisible();
+  await expect(retryError).toContainText("Turn diff unavailable.");
 });
 
 async function useCodeFont(page: Page, codeFontSize: number): Promise<void> {
@@ -1363,6 +2186,46 @@ async function createWorkspaceWithCommittedDiff(): Promise<DirtyWorkspace> {
   return { id: created.workspace.id, repoPath: repo.path };
 }
 
+async function createWorkspaceWithScrollableComparisons(): Promise<DirtyWorkspace> {
+  const repo = await createTempGitRepo("changes-comparison-focus-", {
+    files: [{ path: "tracked.ts", content: "export const tracked = true;\n" }],
+  });
+  const client = await connectSeedClient();
+  cleanupTasks.push({
+    run: async () => {
+      await client.close().catch(() => undefined);
+      await repo.cleanup().catch(() => undefined);
+    },
+  });
+
+  const longFile = Array.from(
+    { length: 120 },
+    (_, index) => `export const line${index} = ${index};`,
+  ).join("\n");
+  execFileSync("git", ["checkout", "-b", "feature"], { cwd: repo.path });
+  await writeComparisonFiles(repo.path, "committed", longFile);
+  execFileSync("git", ["add", "committed"], { cwd: repo.path });
+  execFileSync("git", ["commit", "-m", "Add committed comparison files"], { cwd: repo.path });
+  await writeComparisonFiles(repo.path, "uncommitted", longFile);
+
+  const created = await client.createWorkspace({ source: { kind: "directory", path: repo.path } });
+  if (!created.workspace) throw new Error(created.error ?? "Failed to create comparison workspace");
+  return { id: created.workspace.id, repoPath: repo.path };
+}
+
+async function writeComparisonFiles(
+  repoPath: string,
+  directory: "committed" | "uncommitted",
+  longFile: string,
+): Promise<void> {
+  await mkdir(path.join(repoPath, directory), { recursive: true });
+  await Promise.all([
+    writeFile(path.join(repoPath, directory, "00-before.ts"), `${longFile}\n`),
+    writeFile(path.join(repoPath, directory, "50-target.ts"), "export const target = true;\n"),
+    writeFile(path.join(repoPath, directory, "99-after.ts"), `${longFile}\n`),
+  ]);
+}
+
 async function createWorkspaceWithExactSelectionDiff(content: string): Promise<DirtyWorkspace> {
   const repo = await createTempGitRepo("changes-canvas-selection-", {
     files: [{ path: "src/selection.ts", content: "" }],
@@ -1380,6 +2243,81 @@ async function createWorkspaceWithExactSelectionDiff(content: string): Promise<D
   return { id: created.workspace.id, repoPath: repo.path };
 }
 
+async function createWorkspaceWithTwoSelectionDiffs(): Promise<DirtyWorkspace> {
+  const repo = await createTempGitRepo("changes-canvas-selection-shift-", {
+    files: [
+      { path: "src/first.ts", content: "" },
+      { path: "src/second.ts", content: "" },
+    ],
+  });
+  await Promise.all([
+    writeFile(path.join(repo.path, "src/first.ts"), "FIRST\n"),
+    writeFile(path.join(repo.path, "src/second.ts"), "ABCDEFGHIJ\n"),
+  ]);
+  const client = await connectSeedClient();
+  cleanupTasks.push({
+    run: async () => {
+      await client.close().catch(() => undefined);
+      await repo.cleanup().catch(() => undefined);
+    },
+  });
+  const created = await client.createWorkspace({ source: { kind: "directory", path: repo.path } });
+  if (!created.workspace) throw new Error(created.error ?? "Failed to create selection workspace");
+  return { id: created.workspace.id, repoPath: repo.path };
+}
+
+async function createWorkspaceWithManyTinyDiffs(fileCount: number): Promise<DirtyWorkspace> {
+  const files = Array.from({ length: fileCount }, (_, index) => ({
+    path: `src/file-${String(index).padStart(4, "0")}.ts`,
+    content: "export const value = 0;\n",
+  }));
+  const repo = await createTempGitRepo("changes-canvas-many-files-", { files });
+  await Promise.all(
+    files.map((file, index) =>
+      writeFile(path.join(repo.path, file.path), `export const value = ${index + 1};\n`),
+    ),
+  );
+  const client = await connectSeedClient();
+  cleanupTasks.push({
+    run: async () => {
+      await client.close().catch(() => undefined);
+      await repo.cleanup().catch(() => undefined);
+    },
+  });
+  const created = await client.createWorkspace({ source: { kind: "directory", path: repo.path } });
+  if (!created.workspace) throw new Error(created.error ?? "Failed to create many-file workspace");
+  return { id: created.workspace.id, repoPath: repo.path };
+}
+
+async function createWorkspaceWithStickyTransitionDiff(): Promise<DirtyWorkspace> {
+  const source = Array.from(
+    { length: 48 },
+    (_, index) => `export const value${index} = ${index};`,
+  ).join("\n");
+  const files = ["src/first.ts", "src/second.ts"].map((filePath) => ({
+    path: filePath,
+    content: `${source}\n`,
+  }));
+  const repo = await createTempGitRepo("changes-canvas-sticky-transition-", { files });
+  const changedSource = Array.from(
+    { length: 48 },
+    (_, index) => `export const value${index} = ${index + 100};`,
+  ).join("\n");
+  await Promise.all(
+    files.map((file) => writeFile(path.join(repo.path, file.path), `${changedSource}\n`)),
+  );
+  const client = await connectSeedClient();
+  cleanupTasks.push({
+    run: async () => {
+      await client.close().catch(() => undefined);
+      await repo.cleanup().catch(() => undefined);
+    },
+  });
+  const created = await client.createWorkspace({ source: { kind: "directory", path: repo.path } });
+  if (!created.workspace) throw new Error(created.error ?? "Failed to create sticky workspace");
+  return { id: created.workspace.id, repoPath: repo.path };
+}
+
 async function openWorkspaceChanges(page: Page, workspace: DirtyWorkspace): Promise<void> {
   await page.setViewportSize({ width: 1400, height: 900 });
   await page.goto(buildHostWorkspaceRoute(getServerId(), workspace.id));
@@ -1389,11 +2327,43 @@ async function openWorkspaceChanges(page: Page, workspace: DirtyWorkspace): Prom
   await expectExpandedMountedTabDiff(page);
 }
 
-async function openWorkspaceChangesSurface(page: Page, workspace: DirtyWorkspace): Promise<void> {
+async function openWorkspaceChangesSurface(
+  page: Page,
+  workspace: DirtyWorkspace,
+  timeout?: number,
+): Promise<void> {
   await page.setViewportSize({ width: 1400, height: 900 });
   await page.goto(buildHostWorkspaceRoute(getServerId(), workspace.id));
   await waitForWorkspaceTabsVisible(page);
+  await openChangesPanel(page, timeout);
+}
+
+async function openAgentChangesSurface(page: Page): Promise<void> {
+  const agent = await seedMockAgentWorkspace({
+    repoPrefix: "changes-turn-diff-",
+    title: "Turn diff agent",
+  });
+  cleanupTasks.push({
+    run: async () => {
+      await agent.cleanup().catch(() => undefined);
+    },
+  });
+  await page.setViewportSize({ width: 1400, height: 900 });
+  await openAgentRoute(page, agent);
+  await waitForWorkspaceTabsVisible(page);
   await openChangesPanel(page);
+  await page
+    .getByTestId(`workspace-tab-agent_${agent.agentId}`)
+    .filter({ visible: true })
+    .first()
+    .click();
+}
+
+async function selectLatestTurn(page: Page): Promise<void> {
+  const panel = page.getByTestId("working-diff-panel").filter({ visible: true });
+  await panel.getByTestId("changes-diff-status-trigger").click();
+  await page.getByTestId("changes-diff-mode-turn").click();
+  await expect(panel.getByTestId("changes-diff-status-trigger")).toContainText("Latest turn");
 }
 
 async function openSelectionWorkspaceChanges(page: Page, workspace: DirtyWorkspace): Promise<void> {
@@ -1402,7 +2372,7 @@ async function openSelectionWorkspaceChanges(page: Page, workspace: DirtyWorkspa
   await waitForWorkspaceTabsVisible(page);
   await openChangesPanel(page);
   const diffPanel = page.getByTestId("working-diff-panel").filter({ visible: true });
-  await expect(diffPanel.getByTestId("diff-file-0-name")).toHaveText("selection.ts", {
+  await expect(diffPanel.getByTestId("diff-file-0")).toHaveAccessibleName(/selection\.ts/, {
     timeout: 30_000,
   });
   await expectExpandedMountedTabDiff(page);
@@ -1422,6 +2392,54 @@ async function openChangesInVisibleExplorer(page: Page): Promise<void> {
   await expect(page.getByTestId("working-diff-panel").filter({ visible: true })).toBeVisible({
     timeout: 30_000,
   });
+}
+
+async function selectChangesComparison(
+  page: Page,
+  comparison: "Committed" | "Uncommitted",
+): Promise<void> {
+  const tree = page.getByTestId("changes-tree-panel").filter({ visible: true });
+  await tree.getByTestId("changes-diff-status-trigger").click();
+  await page.getByTestId(`changes-diff-mode-${comparison.toLowerCase()}`).click();
+  await expect(tree.getByTestId("changes-diff-status-trigger")).toContainText(comparison);
+}
+
+async function expectWorkingComparisonFiles(
+  page: Page,
+  comparison: "committed" | "uncommitted",
+): Promise<void> {
+  const tree = changesTree(page);
+  const panel = page.getByTestId("working-diff-panel").filter({ visible: true });
+  const paths = ["00-before.ts", "50-target.ts", "99-after.ts"];
+  await expect(tree.locator('[data-testid^="diff-tree-file-"][data-testid$="-name"]')).toHaveText(
+    paths,
+  );
+  for (const fileName of paths) {
+    await expect(diffHeaderForPath(panel, `${comparison}/${fileName}`)).toBeAttached();
+  }
+}
+
+async function selectChangedFileAndExpectFocused(page: Page, filePath: string): Promise<void> {
+  const tree = changesTree(page);
+  const panel = page.getByTestId("working-diff-panel").filter({ visible: true });
+  const scroller = panel.getByTestId("git-diff-scroll");
+  await scroller.evaluate((element) => {
+    element.scrollTop = 0;
+    element.dispatchEvent(new Event("scroll", { bubbles: false }));
+  });
+
+  await tree.getByText(path.basename(filePath), { exact: true }).click();
+  const header = diffHeaderForPath(panel, filePath);
+  await expect(header).toBeVisible();
+  await expect.poll(() => scroller.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
+
+  const [scrollBounds, headerBounds] = await Promise.all([
+    scroller.boundingBox(),
+    header.boundingBox(),
+  ]);
+  if (!scrollBounds || !headerBounds)
+    throw new Error("Focused diff header geometry is unavailable");
+  expect(headerBounds.y - scrollBounds.y).toBeCloseTo(0, 0);
 }
 
 async function expectExpandedMountedTabDiff(page: Page): Promise<void> {
@@ -1455,7 +2473,16 @@ async function expectStoredCodeFontSize(page: Page, codeFontSize: number): Promi
       if (!raw) {
         return null;
       }
-      return (JSON.parse(raw) as { codeFontSize?: number }).codeFontSize ?? null;
+      const settings: unknown = JSON.parse(raw);
+      if (
+        typeof settings !== "object" ||
+        settings === null ||
+        !("codeFontSize" in settings) ||
+        typeof settings.codeFontSize !== "number"
+      ) {
+        return null;
+      }
+      return settings.codeFontSize;
     })
     .toBe(codeFontSize);
 }
@@ -1488,6 +2515,20 @@ async function clickFirstChangedLine(page: Page): Promise<void> {
   if (!bodyBounds) throw new Error("Expanded diff body has no bounds");
   const lineHeight = Math.round(fontSize * 1.5);
   await page.mouse.click(bodyBounds.x + 120, bodyBounds.y + lineHeight * 1.5);
+}
+
+async function rightClickFirstChangedLine(page: Page, fileIndex = 0): Promise<void> {
+  const body = page.getByTestId(`diff-file-${fileIndex}-body`);
+  const canvas = page.getByTestId("git-diff-canvas");
+  const [bodyBounds, fontSize] = await Promise.all([
+    body.boundingBox(),
+    canvas.evaluate((element) => Number.parseFloat(getComputedStyle(element).fontSize)),
+  ]);
+  if (!bodyBounds) throw new Error("Expanded diff body has no bounds");
+  const lineHeight = Math.round(fontSize * 1.5);
+  await page.mouse.click(bodyBounds.x + 120, bodyBounds.y + lineHeight * 1.5, {
+    button: "right",
+  });
 }
 
 async function hoverFirstChangedGutter(page: Page): Promise<void> {
@@ -1530,8 +2571,9 @@ async function deleteInlineReview(page: Page): Promise<void> {
 async function dragExactAddedText(
   page: Page,
   offsets: { startOffset: number; endOffset: number },
+  fileIndex = 0,
 ): Promise<void> {
-  const body = page.getByTestId("diff-file-0-body");
+  const body = page.getByTestId(`diff-file-${fileIndex}-body`);
   const canvas = page.getByTestId("git-diff-canvas");
   const [bodyBounds, metrics] = await Promise.all([
     body.boundingBox(),
@@ -1692,6 +2734,39 @@ async function horizontallyScrollFirstFile(page: Page, requestedOffset: number):
   return retainedOffset;
 }
 
+async function measureInFlowHeaderMotion(
+  page: Page,
+): Promise<{ headerSurface: number; shell: number }> {
+  return page.getByTestId("git-diff-scroll").evaluate(async (element) => {
+    const scroll = element as HTMLElement;
+    const headerSurface = document.querySelector<HTMLElement>('[data-testid="git-diff-canvas"]');
+    const shell = document.querySelector<HTMLElement>('[data-diff-header-path="src/second.ts"]');
+    if (!headerSurface || !shell) throw new Error("Diff header motion surfaces are unavailable");
+
+    const shellDocumentTop =
+      scroll.scrollTop + shell.getBoundingClientRect().top - scroll.getBoundingClientRect().top;
+    scroll.scrollTop = Math.max(0, shellDocumentTop - scroll.clientHeight + 80);
+    scroll.dispatchEvent(new Event("scroll", { bubbles: false }));
+    await new Promise<void>((resolve) =>
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+    );
+
+    const before = {
+      headerSurface: headerSurface.getBoundingClientRect().top,
+      shell: shell.getBoundingClientRect().top,
+    };
+    scroll.scrollTop += 120;
+    const after = {
+      headerSurface: headerSurface.getBoundingClientRect().top,
+      shell: shell.getBoundingClientRect().top,
+    };
+    return {
+      headerSurface: after.headerSurface - before.headerSurface,
+      shell: after.shell - before.shell,
+    };
+  });
+}
+
 async function longPressFileHeader(page: Page, header: Locator): Promise<void> {
   const bounds = await header.boundingBox();
   if (!bounds) throw new Error("File header has no bounds");
@@ -1699,6 +2774,30 @@ async function longPressFileHeader(page: Page, header: Locator): Promise<void> {
   await page.mouse.down();
   await page.waitForTimeout(600);
   await page.mouse.up();
+}
+
+async function headerCanvasPixel(
+  canvas: Locator,
+  header: Locator,
+  offsetY: number,
+): Promise<string> {
+  const [canvasBounds, headerBounds] = await Promise.all([
+    canvas.boundingBox(),
+    header.boundingBox(),
+  ]);
+  if (!canvasBounds || !headerBounds) throw new Error("Canvas header has no bounds");
+  return canvas.evaluate(
+    (element, point) => {
+      const target = element as HTMLCanvasElement;
+      const ratio = target.width / target.getBoundingClientRect().width;
+      const context = target.getContext("2d");
+      if (!context) throw new Error("Canvas header has no 2D context");
+      return Array.from(
+        context.getImageData(Math.round(point.x * ratio), Math.round(point.y * ratio), 1, 1).data,
+      ).join(",");
+    },
+    { x: 4, y: headerBounds.y - canvasBounds.y + offsetY },
+  );
 }
 
 async function readDiffTypographyGeometry(page: Page): Promise<{

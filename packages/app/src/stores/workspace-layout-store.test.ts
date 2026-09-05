@@ -29,6 +29,8 @@ import {
   findPaneById,
   findPaneContainingTab,
   FOCUSED_PANE_PLACEMENT,
+  getChangesAgentId,
+  getFocusedAgentId,
   getFocusedBrowserId,
   getTreeDepth,
   insertSplit,
@@ -273,6 +275,216 @@ describe("workspace-layout-store helpers", () => {
     });
 
     expect(getFocusedBrowserId({ root, focusedPaneId: "main" })).toBeNull();
+  });
+
+  it("returns the agent focused in the main pane", () => {
+    const root = createPane({
+      id: "main",
+      tabIds: ["agent-a"],
+      focusedTabId: "agent-a",
+      targetsByTabId: { "agent-a": { kind: "agent", agentId: "agent-a" } },
+    });
+
+    expect(getFocusedAgentId({ root, focusedPaneId: "main" }, "explorer")).toBe("agent-a");
+  });
+
+  it("does not use a background agent while Changes is focused in the side panel", () => {
+    const root: SplitNode = {
+      kind: "group",
+      group: {
+        id: "group-root",
+        direction: "horizontal",
+        sizes: [0.7, 0.3],
+        children: [
+          createPane({
+            id: "main",
+            tabIds: ["agent-a"],
+            targetsByTabId: { "agent-a": { kind: "agent", agentId: "agent-a" } },
+          }),
+          createPane({
+            id: "explorer",
+            tabIds: ["changes"],
+            targetsByTabId: { changes: { kind: "working_diff" } },
+          }),
+        ],
+      },
+    };
+
+    expect(getFocusedAgentId({ root, focusedPaneId: "explorer" }, "explorer")).toBeNull();
+  });
+
+  it("uses the only visible agent when Changes has focus", () => {
+    const root: SplitNode = {
+      kind: "group",
+      group: {
+        id: "group-root",
+        direction: "horizontal",
+        sizes: [0.7, 0.3],
+        children: [
+          createPane({
+            id: "main",
+            tabIds: ["agent-a"],
+            targetsByTabId: { "agent-a": { kind: "agent", agentId: "agent-a" } },
+          }),
+          createPane({
+            id: "explorer",
+            tabIds: ["changes"],
+            targetsByTabId: { changes: { kind: "working_diff" } },
+          }),
+        ],
+      },
+    };
+
+    expect(getChangesAgentId({ root, focusedPaneId: "explorer" }, "explorer", null)).toBe(
+      "agent-a",
+    );
+  });
+
+  it("uses the most recently selected visible agent when Changes has focus", () => {
+    const root: SplitNode = {
+      kind: "group",
+      group: {
+        id: "group-root",
+        direction: "horizontal",
+        sizes: [0.35, 0.35, 0.3],
+        children: [
+          createPane({
+            id: "left",
+            tabIds: ["agent-a"],
+            targetsByTabId: { "agent-a": { kind: "agent", agentId: "agent-a" } },
+          }),
+          createPane({
+            id: "right",
+            tabIds: ["agent-b"],
+            targetsByTabId: { "agent-b": { kind: "agent", agentId: "agent-b" } },
+          }),
+          createPane({
+            id: "explorer",
+            tabIds: ["changes"],
+            targetsByTabId: { changes: { kind: "working_diff" } },
+          }),
+        ],
+      },
+    };
+
+    expect(getChangesAgentId({ root, focusedPaneId: "explorer" }, "explorer", "agent-b")).toBe(
+      "agent-b",
+    );
+    expect(getChangesAgentId({ root, focusedPaneId: "explorer" }, "explorer", null)).toBeNull();
+  });
+
+  it("does not reuse a recent agent whose tab is no longer visible", () => {
+    const root = createPane({
+      id: "main",
+      tabIds: ["browser-a", "agent-a"],
+      focusedTabId: "browser-a",
+      targetsByTabId: {
+        "browser-a": { kind: "browser", browserId: "browser-a" },
+        "agent-a": { kind: "agent", agentId: "agent-a" },
+      },
+    });
+
+    expect(getChangesAgentId({ root, focusedPaneId: "main" }, "explorer", "agent-a")).toBeNull();
+  });
+
+  it("does not use a sole background agent when a browser tab is focused", () => {
+    const root = createPane({
+      id: "main",
+      tabIds: ["browser-a", "agent-a"],
+      focusedTabId: "browser-a",
+      targetsByTabId: {
+        "browser-a": { kind: "browser", browserId: "browser-a" },
+        "agent-a": { kind: "agent", agentId: "agent-a" },
+      },
+    });
+
+    expect(getFocusedAgentId({ root, focusedPaneId: "main" }, "explorer")).toBeNull();
+  });
+
+  it("does not use a background agent when a file tab is focused", () => {
+    const root = createPane({
+      id: "main",
+      tabIds: ["file-a", "agent-a"],
+      focusedTabId: "file-a",
+      targetsByTabId: {
+        "file-a": { kind: "file", path: "/repo/file-a.ts" },
+        "agent-a": { kind: "agent", agentId: "agent-a" },
+      },
+    });
+
+    expect(getFocusedAgentId({ root, focusedPaneId: "main" }, "explorer")).toBeNull();
+  });
+
+  it("does not use a background agent when a terminal tab is focused", () => {
+    const root = createPane({
+      id: "main",
+      tabIds: ["terminal-a", "agent-a"],
+      focusedTabId: "terminal-a",
+      targetsByTabId: {
+        "terminal-a": { kind: "terminal", terminalId: "terminal-a" },
+        "agent-a": { kind: "agent", agentId: "agent-a" },
+      },
+    });
+
+    expect(getFocusedAgentId({ root, focusedPaneId: "main" }, "explorer")).toBeNull();
+  });
+
+  it("returns null when Changes is focused and two main panes contain agents", () => {
+    const root: SplitNode = {
+      kind: "group",
+      group: {
+        id: "group-root",
+        direction: "horizontal",
+        sizes: [0.35, 0.35, 0.3],
+        children: [
+          createPane({
+            id: "left",
+            tabIds: ["agent-a"],
+            targetsByTabId: { "agent-a": { kind: "agent", agentId: "agent-a" } },
+          }),
+          createPane({
+            id: "right",
+            tabIds: ["agent-b"],
+            targetsByTabId: { "agent-b": { kind: "agent", agentId: "agent-b" } },
+          }),
+          createPane({
+            id: "explorer",
+            tabIds: ["changes"],
+            targetsByTabId: { changes: { kind: "working_diff" } },
+          }),
+        ],
+      },
+    };
+
+    expect(getFocusedAgentId({ root, focusedPaneId: "explorer" }, "explorer")).toBeNull();
+  });
+
+  it("returns null when no visible main pane contains an agent", () => {
+    const root: SplitNode = {
+      kind: "group",
+      group: {
+        id: "group-root",
+        direction: "horizontal",
+        sizes: [0.5, 0.5],
+        children: [
+          createPane({
+            id: "main",
+            tabIds: ["browser-a"],
+            targetsByTabId: { "browser-a": { kind: "browser", browserId: "browser-a" } },
+          }),
+          createPane({
+            id: "hidden",
+            tabIds: ["agent-hidden"],
+            hidden: true,
+            targetsByTabId: {
+              "agent-hidden": { kind: "agent", agentId: "agent-hidden" },
+            },
+          }),
+        ],
+      },
+    };
+
+    expect(getFocusedAgentId({ root, focusedPaneId: "main" }, "explorer")).toBeNull();
   });
 
   it("keeps tabs in hidden panes while excluding those panes from focus helpers", () => {
@@ -1011,6 +1223,7 @@ describe("workspace-layout-store actions", () => {
       splitSizesByWorkspace: {},
       pinnedAgentIdsByWorkspace: {},
       hiddenAgentIdsByWorkspace: {},
+      lastSelectedAgentIdByWorkspace: {},
       focusRestorationByWorkspace: {},
       explorerSidebarPaneIdByWorkspace: {},
     });
@@ -2222,6 +2435,70 @@ describe("workspace-layout-store actions", () => {
     expect(findPaneById(layout.root, splitPaneId)?.focusedTabId).toBe(terminalTabId);
   });
 
+  it("remembers the selected agent after focus moves to Changes", () => {
+    const workspaceKey = createWorkspaceKey();
+    const store = workspaceLayoutStore.getState();
+
+    store.openTab({
+      workspaceKey,
+      target: { kind: "agent", agentId: "agent-a" },
+      intent: "reveal",
+    });
+    const changesTabId = store.openTab({
+      workspaceKey,
+      target: { kind: "working_diff" },
+      intent: "reveal",
+    })!;
+    store.splitPane(workspaceKey, {
+      tabId: changesTabId,
+      targetPaneId: "main",
+      position: "right",
+    });
+
+    const state = workspaceLayoutStore.getState();
+    const explorerSidebarPaneId = state.explorerSidebarPaneIdByWorkspace[workspaceKey] ?? null;
+    expect(state.lastSelectedAgentIdByWorkspace[workspaceKey]).toBe("agent-a");
+    expect(
+      getChangesAgentId(state.layoutByWorkspace[workspaceKey], explorerSidebarPaneId, "agent-a"),
+    ).toBe("agent-a");
+  });
+
+  it("remembers an agent selected in a visible pane while Changes keeps workspace focus", () => {
+    const workspaceKey = createWorkspaceKey();
+    const store = workspaceLayoutStore.getState();
+
+    const agentATabId = store.openTab({
+      workspaceKey,
+      target: { kind: "agent", agentId: "agent-a" },
+      intent: "reveal",
+    })!;
+    store.openTab({
+      workspaceKey,
+      target: { kind: "agent", agentId: "agent-b" },
+      intent: "reveal",
+    });
+    const changesTabId = store.openTab({
+      workspaceKey,
+      target: { kind: "working_diff" },
+      intent: "reveal",
+    })!;
+    const changesPaneId = store.splitPane(workspaceKey, {
+      tabId: changesTabId,
+      targetPaneId: "main",
+      position: "right",
+    })!;
+
+    store.selectTabInPane(workspaceKey, "main", agentATabId);
+
+    const state = workspaceLayoutStore.getState();
+    const explorerSidebarPaneId = state.explorerSidebarPaneIdByWorkspace[workspaceKey] ?? null;
+    expect(state.layoutByWorkspace[workspaceKey]?.focusedPaneId).toBe(changesPaneId);
+    expect(state.lastSelectedAgentIdByWorkspace[workspaceKey]).toBe("agent-a");
+    expect(
+      getChangesAgentId(state.layoutByWorkspace[workspaceKey], explorerSidebarPaneId, "agent-a"),
+    ).toBe("agent-a");
+  });
+
   it("focusTab reveals an Explorer tab without moving workspace focus", () => {
     useWorkspaceLayoutIds("89898989-8989-8989-8989-898989898989");
     const workspaceKey = createWorkspaceKey();
@@ -3092,7 +3369,7 @@ describe("workspace-layout-store actions", () => {
     expect(findPaneById(layout.root, "explorer")?.hidden).toBe(true);
   });
 
-  it("keeps pinned archived agents in memory per workspace without persisting them", () => {
+  it("keeps explicitly opened pinned agents in memory per workspace without persisting them", () => {
     const workspaceKey = createWorkspaceKey();
     const otherWorkspaceKey = buildWorkspaceTabPersistenceKey({
       serverId: SERVER_ID,
@@ -3102,9 +3379,18 @@ describe("workspace-layout-store actions", () => {
     expect(otherWorkspaceKey).toBeTruthy();
 
     const store = workspaceLayoutStore.getState();
-    store.pinAgent(workspaceKey, "agent-1");
-    store.pinAgent(workspaceKey, "agent-1");
-    store.pinAgent(otherWorkspaceKey as string, "agent-2");
+    store.openTab({
+      workspaceKey,
+      target: { kind: "agent", agentId: "agent-1" },
+      intent: "reveal",
+      pin: true,
+    });
+    store.openTab({
+      workspaceKey: otherWorkspaceKey as string,
+      target: { kind: "agent", agentId: "agent-2" },
+      intent: "reveal",
+      pin: true,
+    });
 
     let state = workspaceLayoutStore.getState();
     expect(Array.from(state.pinnedAgentIdsByWorkspace[workspaceKey] ?? [])).toEqual(["agent-1"]);
@@ -3122,13 +3408,7 @@ describe("workspace-layout-store actions", () => {
 
     const partialize = workspaceLayoutStore.persist.getOptions().partialize;
     expect(partialize).toBeTypeOf("function");
-    expect(partialize?.(state)).toEqual({
-      layoutByWorkspace: {},
-      splitSizesByWorkspace: {},
-      explorerSidebarWidthByWorkspace: {},
-      explorerPaneIdByWorkspace: {},
-      sidePaneIdByWorkspace: {},
-    });
+    expect(partialize?.(state)).not.toHaveProperty("pinnedAgentIdsByWorkspace");
   });
 
   it("keeps hidden agent intents in memory per workspace without persisting them", () => {
@@ -3391,6 +3671,99 @@ describe("workspace-layout-store actions", () => {
     expect(findPaneById(layout.root, "main")?.focusedTabId).toBe(mainTab?.tabId);
   });
 
+  it("reconcileTabs stays stable when startup removes a duplicate agent kept in Explorer", () => {
+    const workspaceKey = createWorkspaceKey();
+    const store = workspaceLayoutStore.getState();
+    workspaceLayoutStore.setState((state) => ({
+      layoutByWorkspace: {
+        ...state.layoutByWorkspace,
+        [workspaceKey]: {
+          root: {
+            kind: "group",
+            group: {
+              id: "root",
+              direction: "horizontal",
+              sizes: [0.78, 0.22],
+              children: [
+                createPane({
+                  id: "main",
+                  tabIds: ["new", "draft-origin-agent"],
+                  focusedTabId: "draft-origin-agent",
+                  targetsByTabId: {
+                    new: { kind: "new_tab" },
+                    "draft-origin-agent": { kind: "agent", agentId: "agent-1" },
+                  },
+                }),
+                createPane({
+                  id: "explorer",
+                  tabIds: ["files", "changes_tree", "agent_agent-1"],
+                  focusedTabId: "agent_agent-1",
+                  targetsByTabId: {
+                    files: { kind: "files" },
+                    changes_tree: { kind: "changes_tree" },
+                    "agent_agent-1": { kind: "agent", agentId: "agent-1" },
+                  },
+                }),
+              ],
+            },
+          },
+          focusedPaneId: "main",
+        },
+      },
+      explorerSidebarPaneIdByWorkspace: {
+        ...state.explorerSidebarPaneIdByWorkspace,
+        [workspaceKey]: "explorer",
+      },
+    }));
+
+    store.reconcileTabs(workspaceKey, {
+      agentsHydrated: false,
+      terminalsHydrated: false,
+      activeAgentIds: [],
+      autoOpenAgentIds: [],
+      knownAgentIds: [],
+      knownTerminalIds: [],
+      standaloneTerminalIds: [],
+    });
+    expect(workspaceLayoutStore.getState().layoutByWorkspace[workspaceKey].focusedPaneId).toBe(
+      "main",
+    );
+
+    workspaceLayoutStore.setState((state) => ({
+      layoutByWorkspace: {
+        ...state.layoutByWorkspace,
+        [workspaceKey]: {
+          ...state.layoutByWorkspace[workspaceKey],
+          focusedPaneId: "explorer",
+        },
+      },
+    }));
+
+    const emptySnapshot = {
+      agentsHydrated: true,
+      terminalsHydrated: true,
+      activeAgentIds: [],
+      autoOpenAgentIds: [],
+      knownAgentIds: [],
+      knownTerminalIds: [],
+      standaloneTerminalIds: [],
+      hasActivePendingDraftCreate: false,
+    };
+    store.reconcileTabs(workspaceKey, emptySnapshot);
+    store.reconcileTabs(workspaceKey, emptySnapshot);
+    const afterSecondReconcile = workspaceLayoutStore.getState().layoutByWorkspace[workspaceKey];
+    store.reconcileTabs(workspaceKey, emptySnapshot);
+    const afterThirdReconcile = workspaceLayoutStore.getState().layoutByWorkspace[workspaceKey];
+
+    expect(afterThirdReconcile).toBe(afterSecondReconcile);
+    const mainTabs = collectAllTabs(afterThirdReconcile.root).filter(
+      (tab) => findPaneContainingTab(afterThirdReconcile.root, tab.tabId)?.id === "main",
+    );
+    expect(mainTabs).toEqual([
+      expect.objectContaining({ target: expect.objectContaining({ kind: "draft" }) }),
+    ]);
+  });
+
   it("reconcileTabs does not auto-open subagents omitted from autoOpenAgentIds", () => {
     const workspaceKey = createWorkspaceKey();
 
@@ -3560,14 +3933,19 @@ describe("workspace-layout-store actions", () => {
     ]);
   });
 
-  it("pinning an agent clears hidden intent", () => {
+  it("opening a pinned agent clears hidden intent", () => {
     const workspaceKey = createWorkspaceKey();
     const store = workspaceLayoutStore.getState();
 
     store.hideAgent(workspaceKey, "agent-1");
     expect(workspaceLayoutStore.getState().hiddenAgentIdsByWorkspace[workspaceKey]).toBeDefined();
 
-    store.pinAgent(workspaceKey, "agent-1");
+    store.openTab({
+      workspaceKey,
+      target: { kind: "agent", agentId: "agent-1" },
+      intent: "reveal",
+      pin: true,
+    });
 
     const state = workspaceLayoutStore.getState();
     expect(state.hiddenAgentIdsByWorkspace[workspaceKey]).toBeUndefined();
@@ -3582,8 +3960,8 @@ describe("workspace-layout-store actions", () => {
       workspaceKey: workspaceKey,
       target: { kind: "agent", agentId: "archived-agent" },
       intent: "reveal",
+      pin: true,
     });
-    store.pinAgent(workspaceKey, "archived-agent");
     store.reconcileTabs(workspaceKey, {
       agentsHydrated: true,
       terminalsHydrated: true,
@@ -3637,8 +4015,8 @@ describe("workspace-layout-store actions", () => {
       workspaceKey: workspaceKey,
       target: { kind: "agent", agentId: "archived-agent" },
       intent: "reveal",
+      pin: true,
     });
-    store.pinAgent(workspaceKey, "archived-agent");
     store.reconcileTabs(workspaceKey, {
       agentsHydrated: true,
       terminalsHydrated: true,
@@ -3654,6 +4032,48 @@ describe("workspace-layout-store actions", () => {
         .filter((tab) => tab.target.kind === "agent")
         .map((tab) => tab.tabId),
     ).toEqual(["agent_archived-agent"]);
+  });
+
+  it("atomically reveals, focuses, and pins an archived agent against reconciliation", () => {
+    const workspaceKey = createWorkspaceKey();
+    const store = workspaceLayoutStore.getState();
+    store.openTab({
+      workspaceKey,
+      target: { kind: "agent", agentId: "first-agent" },
+      intent: "reveal",
+    });
+    store.openTab({
+      workspaceKey,
+      target: { kind: "agent", agentId: "second-agent" },
+      intent: "reveal",
+    });
+    store.hideAgent(workspaceKey, "archived-agent");
+
+    const archivedTabId = store.openTab({
+      workspaceKey,
+      target: { kind: "agent", agentId: "archived-agent" },
+      intent: "reveal",
+      pin: true,
+    });
+    store.reconcileTabs(workspaceKey, {
+      agentsHydrated: true,
+      terminalsHydrated: true,
+      activeAgentIds: ["first-agent", "second-agent"],
+      autoOpenAgentIds: ["first-agent", "second-agent"],
+      knownAgentIds: ["first-agent", "second-agent"],
+      standaloneTerminalIds: [],
+    });
+
+    const state = workspaceLayoutStore.getState();
+    const layout = state.layoutByWorkspace[workspaceKey];
+    expect(contentTabs(state.getWorkspaceTabs(workspaceKey)).map((tab) => tab.tabId)).toContain(
+      archivedTabId,
+    );
+    expect(findPaneById(layout.root, layout.focusedPaneId)?.focusedTabId).toBe(archivedTabId);
+    expect(Array.from(state.pinnedAgentIdsByWorkspace[workspaceKey] ?? [])).toContain(
+      "archived-agent",
+    );
+    expect(state.hiddenAgentIdsByWorkspace[workspaceKey]).toBeUndefined();
   });
 
   it("retargeting a tab to an agent clears hidden intent", () => {

@@ -1,0 +1,48 @@
+npmRebuild: false
+appId: sh.paseo.desktop.turn-diffs
+productName: Paseo-Fork
+executableName: Paseo-Fork
+afterPack: ./scripts/after-pack.js
+afterSign: ./scripts/after-sign.js
+directories:
+  output: release-fork
+files:
+  - dist/**/*
+  - "!**/*.map"
+  - "!node_modules/@getpaseo/*/src/**"
+  - "!node_modules/@getpaseo/**/*.test.*"
+  - "!node_modules/@getpaseo/**/*.spec.*"
+  - "!node_modules/@getpaseo/server/dist/server/web-ui/**"
+  - "!node_modules/@getpaseo/*/.debug/**"
+  - "!node_modules/@getpaseo/*/.tasks/**"
+  - "!node_modules/@getpaseo/*/conversations/**"
+  - "!node_modules/@getpaseo/*/test-results/**"
+asarUnpack:
+  - dist/daemon/node-entrypoint-runner.js
+  - node_modules/@getpaseo/server/dist/server/terminal/shell-integration/**/*
+extraResources:
+  - from: ../app/dist
+    to: app-dist
+  - from: assets/editor-targets
+    to: editor-target-icons
+mac:
+  artifactName: "Paseo-Fork-${version}-${arch}.${ext}"
+  category: public.app-category.developer-tools
+  icon: assets/icon.icns
+  hardenedRuntime: true
+  notarize: false
+  entitlements: build/entitlements.mac.plist
+  entitlementsInherit: build/entitlements.mac.inherit.plist
+  extendInfo:
+    CFBundleDisplayName: Paseo Fork
+    # Electron derives its helper executable path from CFBundleName. Keep this
+    # aligned with productName even though the user-facing name uses a space.
+    CFBundleName: Paseo-Fork
+  extraResources:
+    - from: bin/paseo
+      to: bin/paseo
+    - from: assets/icon.png
+      to: icon.png
+  target:
+    - dmg
+    - zip

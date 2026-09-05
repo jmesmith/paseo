@@ -1,8 +1,10 @@
 import type pino from "pino";
-import type { SubscribeCheckoutDiffRequest, SessionOutboundMessage } from "./messages.js";
+import type { CheckoutDiffCompare } from "../utils/checkout-git.js";
+import type { SessionOutboundMessage } from "./messages.js";
 import type { WorkspaceGitRuntimeSnapshot, WorkspaceGitService } from "./workspace-git-service.js";
 import { expandTilde } from "../utils/path.js";
 import { toCheckoutError } from "./checkout-git-utils.js";
+import { captureWorktreeNow } from "./turn-diff/capture.js";
 
 const CHECKOUT_DIFF_WATCH_DEBOUNCE_MS = 150;
 
@@ -15,7 +17,20 @@ type CheckoutDiffWorkspace = Pick<
   | "requestWorkingTreeWatch"
 >;
 
-export type CheckoutDiffCompareInput = SubscribeCheckoutDiffRequest["compare"];
+interface CapturedCheckoutDiffCompare {
+  mode: "checkpoint" | "turn";
+  startTreeOid: string;
+  targetTreeOid?: string;
+  ignoreWhitespace?: boolean;
+}
+
+export type CheckoutDiffCompareInput = CheckoutDiffCompare | CapturedCheckoutDiffCompare;
+
+function isCapturedCompare(
+  compare: CheckoutDiffCompareInput,
+): compare is CapturedCheckoutDiffCompare {
+  return compare.mode === "checkpoint" || compare.mode === "turn";
+}
 
 export type CheckoutDiffSnapshotPayload = Omit<
   Extract<SessionOutboundMessage, { type: "checkout_diff_update" }>["payload"],
@@ -63,6 +78,7 @@ export interface CheckoutDiffSubscription {
 
 export class CheckoutDiffManager {
   private readonly workspaceGitService: CheckoutDiffWorkspace;
+  private readonly paseoHome: string;
   private readonly targets = new Map<string, CheckoutDiffWatchTarget>();
 
   constructor(options: {
@@ -71,6 +87,7 @@ export class CheckoutDiffManager {
     workspaceGitService: CheckoutDiffWorkspace;
   }) {
     this.workspaceGitService = options.workspaceGitService;
+    this.paseoHome = options.paseoHome;
   }
 
   async subscribe(
@@ -147,20 +164,53 @@ export class CheckoutDiffManager {
 
   private normalizeCompare(compare: CheckoutDiffCompareInput): CheckoutDiffCompareInput {
     const ignoreWhitespace = compare.ignoreWhitespace === true;
+    if (isCapturedCompare(compare)) {
+      return {
+        mode: compare.mode,
+        startTreeOid: compare.startTreeOid,
+        ...(compare.targetTreeOid ? { targetTreeOid: compare.targetTreeOid } : {}),
+        ignoreWhitespace,
+      };
+    }
     if (compare.mode === "uncommitted") {
-      return { mode: "uncommitted", ignoreWhitespace };
+      return {
+        mode: "uncommitted",
+        ignoreWhitespace,
+      };
     }
     const trimmedBaseRef = compare.baseRef?.trim();
-    return trimmedBaseRef
-      ? { mode: "base", baseRef: trimmedBaseRef, ignoreWhitespace }
-      : { mode: "base", ignoreWhitespace };
+    if (trimmedBaseRef) {
+      return {
+        mode: "base",
+        baseRef: trimmedBaseRef,
+        ...(compare.targetRef ? { targetRef: compare.targetRef } : {}),
+        ...(compare.includeUntracked === true ? { includeUntracked: true } : {}),
+        ignoreWhitespace,
+      };
+    }
+    return {
+      mode: "base",
+      ...(compare.targetRef ? { targetRef: compare.targetRef } : {}),
+      ...(compare.includeUntracked === true ? { includeUntracked: true } : {}),
+      ignoreWhitespace,
+    };
   }
 
   private buildTargetKey(cwd: string, compare: CheckoutDiffCompareInput): string {
+    if (isCapturedCompare(compare)) {
+      return JSON.stringify([
+        cwd,
+        compare.mode,
+        compare.startTreeOid,
+        compare.targetTreeOid ?? "now",
+        compare.ignoreWhitespace === true,
+      ]);
+    }
     return JSON.stringify([
       cwd,
       compare.mode,
       compare.mode === "base" ? (compare.baseRef ?? "") : "",
+      compare.mode === "base" ? (compare.targetRef ?? "") : "",
       compare.ignoreWhitespace === true,
     ]);
   }
@@ -251,14 +301,37 @@ export class CheckoutDiffManager {
   ): Promise<CheckoutDiffSnapshotPayload> {
     const diffCwd = options?.diffCwd ?? cwd;
     try {
-      const diffResult = await this.workspaceGitService.getCheckoutDiff(
-        diffCwd,
-        {
-          mode: compare.mode,
-          baseRef: compare.baseRef,
+      let checkoutCompare: CheckoutDiffCompare;
+      if (isCapturedCompare(compare)) {
+        let targetTreeOid = compare.targetTreeOid;
+        if (!targetTreeOid) {
+          const capture = await captureWorktreeNow({ cwd: diffCwd, paseoHome: this.paseoHome });
+          if (capture.status === "failed") {
+            throw new Error(`Unable to capture current worktree: ${capture.reason}`);
+          }
+          targetTreeOid = capture.treeOid;
+        }
+        checkoutCompare = {
+          mode: "base",
+          baseRef: compare.startTreeOid,
+          targetRef: targetTreeOid,
+          includeUntracked: false,
           ignoreWhitespace: compare.ignoreWhitespace,
           includeStructured: true,
-        },
+        };
+      } else {
+        checkoutCompare = {
+          mode: compare.mode,
+          baseRef: compare.baseRef,
+          targetRef: compare.targetRef,
+          includeUntracked: compare.includeUntracked,
+          ignoreWhitespace: compare.ignoreWhitespace,
+          includeStructured: true,
+        };
+      }
+      const diffResult = await this.workspaceGitService.getCheckoutDiff(
+        diffCwd,
+        checkoutCompare,
         options?.force
           ? { force: true, reason: options.reason ?? "checkout-diff-refresh" }
           : undefined,
@@ -358,6 +431,9 @@ export class CheckoutDiffManager {
   }
 
   private async openTarget(target: CheckoutDiffWatchTarget): Promise<void> {
+    if (isCapturedCompare(target.compare) && target.compare.targetTreeOid) {
+      return;
+    }
     if (target.compare.mode === "base") {
       const snapshot =
         this.workspaceGitService.peekSnapshot(target.cwd) ??

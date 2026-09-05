@@ -1184,6 +1184,49 @@ export function getFocusedBrowserId(layout: WorkspaceLayout | null | undefined):
   return focusedTab?.target.kind === "browser" ? focusedTab.target.browserId : null;
 }
 
+export function getFocusedAgentId(
+  layout: WorkspaceLayout | null | undefined,
+  sidePanelPaneId: string | null,
+): string | null {
+  if (!layout) {
+    return null;
+  }
+  const panes = collectAllPanes(layout.root).filter((pane) => pane.id !== sidePanelPaneId);
+  const focusedPane = panes.find((pane) => pane.id === layout.focusedPaneId) ?? null;
+  const tabsById = new Map(collectAllTabs(layout.root).map((tab) => [tab.tabId, tab]));
+  const focusedTab = focusedPane?.focusedTabId
+    ? (tabsById.get(focusedPane.focusedTabId) ?? null)
+    : null;
+  return focusedTab?.target.kind === "agent" ? focusedTab.target.agentId : null;
+}
+
+export function getChangesAgentId(
+  layout: WorkspaceLayout | null | undefined,
+  sidePanelPaneId: string | null,
+  recentAgentId: string | null,
+): string | null {
+  const focusedAgentId = getFocusedAgentId(layout, sidePanelPaneId);
+  if (focusedAgentId || !layout) {
+    return focusedAgentId;
+  }
+
+  const tabsById = new Map(collectAllTabs(layout.root).map((tab) => [tab.tabId, tab]));
+  const visibleAgentIds = new Set(
+    collectAllPanes(layout.root).flatMap((pane) => {
+      if (pane.id === sidePanelPaneId || !pane.focusedTabId) {
+        return [];
+      }
+      const tab = tabsById.get(pane.focusedTabId);
+      return tab?.target.kind === "agent" ? [tab.target.agentId] : [];
+    }),
+  );
+
+  if (recentAgentId && visibleAgentIds.has(recentAgentId)) {
+    return recentAgentId;
+  }
+  return visibleAgentIds.size === 1 ? ([...visibleAgentIds][0] ?? null) : null;
+}
+
 export function createDefaultLayout(): WorkspaceLayout {
   return {
     root: createPaneNode({ id: DEFAULT_PANE_ID, tabs: [createNewWorkspaceTab()] }),

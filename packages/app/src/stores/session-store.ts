@@ -61,6 +61,7 @@ import {
   type TurnPresentation,
   type TurnLivenessTransition,
 } from "@/timeline/turn-liveness";
+import { resetUnsupportedCaptureComparisons } from "@/git/working-diff-comparison";
 
 export interface AgentRuntimeInfo {
   provider: AgentProvider;
@@ -833,6 +834,14 @@ export const useSessionStore = create<SessionStore>()(
       },
 
       updateSessionServerInfo: (serverId, info) => {
+        if (!get().sessions[serverId]) {
+          return;
+        }
+        resetUnsupportedCaptureComparisons({
+          serverId,
+          checkpointsAvailable: info.features?.checkoutCheckpoints === true,
+          turnDiffsAvailable: info.features?.turnDiffs === true,
+        });
         set((prev) => {
           const session = prev.sessions[serverId];
           if (!session) {

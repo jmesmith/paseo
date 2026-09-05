@@ -28,6 +28,7 @@ import {
 } from "../../test-utils/workspace-git-service-stub.js";
 import { expandTilde } from "../../../utils/path.js";
 import type { GitMetadataGenerator } from "./git-metadata-generator.js";
+import { ManualBaselineStore } from "../../turn-diff/baseline.js";
 
 function isCheckDetailsResponse(msg: SessionOutboundMessage): boolean {
   return msg.type === "checkout.forge.get_check_details.response";
@@ -169,6 +170,16 @@ function makeCheckoutSession(options?: {
     checkoutDiffManager:
       options?.diff ?? createFakeDiffSubscriber({ cwd: "", files: [], error: null }).subscriber,
     gitMetadataGenerator,
+    baselineStore: new ManualBaselineStore("/tmp/paseo-home"),
+    turnDiffs: {
+      resolveTurn: async () => null,
+      subscribeTransitions: () => () => undefined,
+    },
+    resolveBaselineIdentity: async (cwd) => ({
+      gitCommonDir: join(cwd, ".git"),
+      worktreeRoot: cwd,
+    }),
+    serverId: "srv_test",
     paseoHome: "/tmp/paseo-home",
     worktreesRoot: undefined,
     logger: pino({ level: "silent" }),
@@ -633,10 +644,10 @@ describe("CheckoutSession", () => {
   });
 
   describe("status updates", () => {
-    it("emits a checkout status update for a workspace git snapshot", () => {
+    it("emits a checkout status update for a workspace git snapshot", async () => {
       const { checkout, emitted } = makeCheckoutSession();
 
-      checkout.emitStatusUpdate("/repo", createGitSnapshot("/repo", "main"));
+      await checkout.emitStatusUpdate("/repo", createGitSnapshot("/repo", "main"));
 
       expect(emitted).toEqual([
         {
@@ -646,12 +657,12 @@ describe("CheckoutSession", () => {
       ]);
     });
 
-    it("does not emit the same checkout status twice", () => {
+    it("does not emit the same checkout status twice", async () => {
       const { checkout, emitted } = makeCheckoutSession();
       const snapshot = createGitSnapshot("/repo", "main");
 
-      checkout.emitStatusUpdate("/repo", snapshot);
-      checkout.emitStatusUpdate("/repo", snapshot);
+      await checkout.emitStatusUpdate("/repo", snapshot);
+      await checkout.emitStatusUpdate("/repo", snapshot);
 
       expect(emitted).toHaveLength(1);
     });

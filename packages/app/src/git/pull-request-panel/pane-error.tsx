@@ -6,18 +6,29 @@ import { Button } from "@/components/ui/button";
 
 export function PullRequestPaneError({
   onRetry,
+  onDismiss,
   message,
+  testID = "pr-pane-error",
 }: {
   onRetry: () => void;
+  onDismiss?: () => void;
   message?: string;
+  testID?: string;
 }) {
   const { t } = useTranslation();
   return (
-    <View style={styles.root} testID="pr-pane-error">
+    <View style={styles.root} testID={testID}>
       <Text style={styles.message}>{message ?? t("workspace.git.diff.failedRefresh")}</Text>
-      <Button variant="ghost" size="xs" leftIcon={RotateCw} onPress={onRetry}>
-        {t("common.actions.retry")}
-      </Button>
+      <View style={styles.actions}>
+        <Button variant="ghost" size="xs" leftIcon={RotateCw} onPress={onRetry}>
+          {t("common.actions.retry")}
+        </Button>
+        {onDismiss ? (
+          <Button variant="ghost" size="xs" onPress={onDismiss}>
+            {t("common.actions.dismiss")}
+          </Button>
+        ) : null}
+      </View>
     </View>
   );
 }
@@ -35,5 +46,9 @@ const styles = StyleSheet.create((theme) => ({
     fontSize: theme.fontSize.sm,
     color: theme.colors.foregroundMuted,
     textAlign: "center",
+  },
+  actions: {
+    flexDirection: "row",
+    gap: theme.spacing[2],
   },
 }));

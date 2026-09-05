@@ -11,7 +11,11 @@ import {
   prPanePipelineQueryKey,
   prPaneTimelineQueryKey,
 } from "@/git/pull-request-panel/query-keys";
-import { resetReviewDraftStore, useReviewDraftStore } from "@/review/store";
+import {
+  resetWorkingDiffComparisons,
+  resolveWorkingDiffComparison,
+  selectWorkingDiffComparison,
+} from "@/git/working-diff-comparison";
 import {
   applyCheckoutStatusUpdateFromEvent,
   ensureCheckoutStatus,
@@ -87,10 +91,22 @@ function checkoutStatusUpdate(
   };
 }
 
-function setDiffModeOverride(isDirtyAtSelection: boolean): void {
-  useReviewDraftStore.getState().setDiffModeOverride({
-    scopeKey: "review:scope",
-    override: { serverId, cwd, mode: "base", isDirtyAtSelection },
+function setCheckpointOverride(scopeKey: string, overrideCwd = cwd): void {
+  selectWorkingDiffComparison({
+    serverId,
+    workspaceId: scopeKey,
+    cwd: overrideCwd,
+    selection: { kind: "checkpoint" },
+    isDirty: false,
+  });
+}
+
+function selectBaseComparison(isDirtyAtSelection: boolean): void {
+  selectWorkingDiffComparison({
+    serverId,
+    cwd,
+    selection: { kind: "base" },
+    isDirty: isDirtyAtSelection,
   });
 }
 
@@ -99,7 +115,7 @@ function createQueryClient(): QueryClient {
 }
 
 beforeEach(() => {
-  resetReviewDraftStore();
+  resetWorkingDiffComparisons();
 });
 
 describe("fetchCheckoutStatus", () => {
@@ -113,13 +129,40 @@ describe("fetchCheckoutStatus", () => {
     expect(client.getCheckoutStatus).toHaveBeenCalledExactlyOnceWith(cwd);
   });
 
-  it("expires a manual diff-mode override when the fetched dirty state flipped", async () => {
-    setDiffModeOverride(true);
+  it("expires a manual working-diff comparison when the fetched dirty state flipped", async () => {
+    selectBaseComparison(true);
     const client = { getCheckoutStatus: vi.fn(async () => checkoutStatus({ isDirty: false })) };
 
     await fetchCheckoutStatus({ client, serverId, cwd });
 
-    expect(useReviewDraftStore.getState().diffModeOverrides["review:scope"]).toBeUndefined();
+    expect(resolveWorkingDiffComparison({ serverId, cwd, isDirty: false })).toEqual({
+      kind: "base",
+    });
+    expect(resolveWorkingDiffComparison({ serverId, cwd, isDirty: true })).toEqual({
+      kind: "uncommitted",
+    });
+  });
+
+  it("preserves checkpoint selections when a fetched status reports an error", async () => {
+    setCheckpointOverride("compare-selection:left");
+    const client = {
+      getCheckoutStatus: vi.fn(async () =>
+        checkoutStatus({
+          error: { code: "UNKNOWN", message: "Status temporarily unavailable" },
+        }),
+      ),
+    };
+
+    await fetchCheckoutStatus({ client, serverId, cwd });
+
+    expect(
+      resolveWorkingDiffComparison({
+        serverId,
+        workspaceId: "compare-selection:left",
+        cwd,
+        isDirty: false,
+      }),
+    ).toEqual({ kind: "checkpoint" });
   });
 });
 
@@ -233,9 +276,9 @@ describe("applyCheckoutStatusUpdateFromEvent", () => {
     ).toBe("unauthenticated");
   });
 
-  it("expires a manual diff-mode override when the pushed dirty state flipped", () => {
+  it("expires a manual working-diff comparison when the pushed dirty state flipped", () => {
     const queryClient = createQueryClient();
-    setDiffModeOverride(false);
+    selectBaseComparison(false);
 
     applyCheckoutStatusUpdateFromEvent({
       queryClient,
@@ -243,12 +286,14 @@ describe("applyCheckoutStatusUpdateFromEvent", () => {
       message: checkoutStatusUpdate(checkoutStatus({ isDirty: true })),
     });
 
-    expect(useReviewDraftStore.getState().diffModeOverrides["review:scope"]).toBeUndefined();
+    expect(resolveWorkingDiffComparison({ serverId, cwd, isDirty: true })).toEqual({
+      kind: "uncommitted",
+    });
   });
 
-  it("keeps a manual diff-mode override while the pushed dirty state still matches", () => {
+  it("keeps a manual working-diff comparison while the pushed dirty state still matches", () => {
     const queryClient = createQueryClient();
-    setDiffModeOverride(true);
+    selectBaseComparison(true);
 
     applyCheckoutStatusUpdateFromEvent({
       queryClient,
@@ -256,7 +301,98 @@ describe("applyCheckoutStatusUpdateFromEvent", () => {
       message: checkoutStatusUpdate(checkoutStatus({ isDirty: true })),
     });
 
-    expect(useReviewDraftStore.getState().diffModeOverrides["review:scope"]).toBeDefined();
+    expect(resolveWorkingDiffComparison({ serverId, cwd, isDirty: true })).toEqual({
+      kind: "base",
+    });
+  });
+
+  it("resets checkpoint selections on every surface when a pushed clear reports no baseline", () => {
+    const queryClient = createQueryClient();
+    setCheckpointOverride("compare-selection:left");
+    setCheckpointOverride("compare-selection:right");
+    setCheckpointOverride("compare-selection:other-checkout", "/other");
+
+    applyCheckoutStatusUpdateFromEvent({
+      queryClient,
+      serverId,
+      message: checkoutStatusUpdate(checkoutStatus()),
+    });
+
+    expect(
+      resolveWorkingDiffComparison({
+        serverId,
+        workspaceId: "compare-selection:left",
+        cwd,
+        isDirty: false,
+      }),
+    ).toEqual({ kind: "base" });
+    expect(
+      resolveWorkingDiffComparison({
+        serverId,
+        workspaceId: "compare-selection:right",
+        cwd,
+        isDirty: false,
+      }),
+    ).toEqual({ kind: "base" });
+    expect(
+      resolveWorkingDiffComparison({
+        serverId,
+        workspaceId: "compare-selection:other-checkout",
+        cwd: "/other",
+        isDirty: false,
+      }),
+    ).toEqual({ kind: "checkpoint" });
+  });
+
+  it("preserves checkpoint selections when a pushed status reports an error", () => {
+    const queryClient = createQueryClient();
+    setCheckpointOverride("compare-selection:left");
+
+    applyCheckoutStatusUpdateFromEvent({
+      queryClient,
+      serverId,
+      message: checkoutStatusUpdate(
+        checkoutStatus({
+          error: { code: "UNKNOWN", message: "Status temporarily unavailable" },
+        }),
+      ),
+    });
+
+    expect(
+      resolveWorkingDiffComparison({
+        serverId,
+        workspaceId: "compare-selection:left",
+        cwd,
+        isDirty: false,
+      }),
+    ).toEqual({ kind: "checkpoint" });
+  });
+
+  it("keeps checkpoint selections while status names the current baseline", () => {
+    const queryClient = createQueryClient();
+    setCheckpointOverride("compare-selection:left");
+
+    applyCheckoutStatusUpdateFromEvent({
+      queryClient,
+      serverId,
+      message: checkoutStatusUpdate(
+        checkoutStatus({
+          checkpointBaseline: {
+            treeOid: "baseline-a",
+            capturedAt: "2026-08-24T12:00:00.000Z",
+          },
+        }),
+      ),
+    });
+
+    expect(
+      resolveWorkingDiffComparison({
+        serverId,
+        workspaceId: "compare-selection:left",
+        cwd,
+        isDirty: false,
+      }),
+    ).toEqual({ kind: "checkpoint" });
   });
 
   it("invalidates PR detail queries when the prStatus changes, ignoring the volatile requestId", () => {

@@ -1,4 +1,4 @@
-import { useState, useCallback, useMemo, type ReactElement, type ReactNode } from "react";
+import { useState, useCallback, useMemo, useRef, type ReactElement, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 import { TreeRail } from "@/components/tree-rail";
@@ -91,14 +91,22 @@ import {
   toolbarLabelTriggerTextStyle,
   toolbarLabelTriggerStyle,
 } from "@/components/ui/toolbar-label-trigger";
-import { FOCUSED_PANE_PLACEMENT, useWorkspaceLayoutStore } from "@/stores/workspace-layout-store";
+import {
+  FOCUSED_PANE_PLACEMENT,
+  getChangesAgentId,
+  selectExplorerSidebarPaneId,
+  useWorkspaceLayoutStore,
+} from "@/stores/workspace-layout-store";
 import type { WorkspaceTabPlacement } from "@/stores/workspace-layout-actions";
 import type { WorkspaceTabTarget } from "@/workspace-tabs/model";
 import { buildWorkspaceTabPersistenceKey } from "@/workspace-tabs/model";
 import { isWeb } from "@/constants/platform";
+import { isGitCompareMode, type ChangesCompareMode } from "@/git/compare-mode";
 import { usePublishWorkingDiffAttachment, useWorkingDiff } from "@/git/use-working-diff";
 import type { CheckoutStatusPayload } from "@/git/use-status-query";
 import { DiffTooLargeState } from "@/git/diff-too-large-state";
+import { PullRequestPaneError } from "@/git/pull-request-panel/pane-error";
+import { useHostFeature } from "@/runtime/host-features";
 import { openDesktopTarget, useDesktopOpenTargets } from "@/workspace/desktop-open-targets";
 import { PullRequestStateIcon } from "@/git/pull-request-state-icon";
 import { openExternalUrl } from "@/utils/open-external-url";
@@ -137,7 +145,7 @@ function useDiscardChangesAction({
 }: {
   serverId: string;
   cwd: string;
-  diffMode: "uncommitted" | "base";
+  diffMode: ChangesCompareMode;
 }): ((path: string, oldPath?: string) => void) | undefined {
   const { t } = useTranslation();
   const toast = useToast();
@@ -187,7 +195,6 @@ interface ChangesSurfaceProps {
   cwd: string;
   enabled?: boolean;
   presentation?: ChangesPresentation;
-  modeScope: string;
   focusPath?: string;
   focusRequestId?: number;
   onOpenFile?: (path: string) => void;
@@ -285,24 +292,224 @@ export function DiffLayoutToggle({
   );
 }
 
+interface BaselineActionOwner {
+  contextKey: string;
+}
+
+interface BaselineActionError {
+  owner: BaselineActionOwner;
+  action: "set" | "clear";
+  message: string;
+}
+
+function baselineActionKind(error: BaselineActionError | null): "set" | "clear" | null {
+  return error?.action ?? null;
+}
+
+function useBaselineActions({
+  serverId,
+  cwd,
+  diffMode,
+  onBaselineSet,
+  onBaselineCleared,
+}: {
+  serverId: string;
+  cwd: string;
+  diffMode: ChangesCompareMode;
+  onBaselineSet: () => void;
+  onBaselineCleared: () => void;
+}) {
+  const { t } = useTranslation();
+  const runSetCheckpoint = useCheckoutGitActionsStore((state) => state.setCheckpoint);
+  const runClearCheckpoint = useCheckoutGitActionsStore((state) => state.clearCheckpoint);
+  const isSettingCheckpoint =
+    useCheckoutGitActionsStore((state) =>
+      state.getStatus({ serverId, cwd, actionId: "set-checkpoint" }),
+    ) === "pending";
+  const isClearingCheckpoint =
+    useCheckoutGitActionsStore((state) =>
+      state.getStatus({ serverId, cwd, actionId: "clear-checkpoint" }),
+    ) === "pending";
+  const actionOwner = useMemo<BaselineActionOwner>(
+    () => ({ contextKey: `${serverId}\u0000${cwd}\u0000${diffMode}` }),
+    [cwd, diffMode, serverId],
+  );
+  const currentActionOwner = useRef(actionOwner);
+  currentActionOwner.current = actionOwner;
+  const currentDiffMode = useRef(diffMode);
+  currentDiffMode.current = diffMode;
+  const [actionError, setActionError] = useState<BaselineActionError | null>(null);
+  const dismissActionError = useCallback(() => setActionError(null), []);
+  const setBaseline = useCallback(() => {
+    if (isSettingCheckpoint || isClearingCheckpoint) return;
+    const startedBy = actionOwner;
+    setActionError(null);
+    void (async () => {
+      try {
+        await runSetCheckpoint({ serverId, cwd });
+        onBaselineSet();
+      } catch (error) {
+        if (currentActionOwner.current === startedBy) {
+          setActionError({
+            owner: startedBy,
+            action: "set",
+            message:
+              error instanceof Error ? error.message : t("workspace.git.diff.failedSetBaseline"),
+          });
+        }
+      }
+    })();
+  }, [
+    actionOwner,
+    cwd,
+    isClearingCheckpoint,
+    isSettingCheckpoint,
+    onBaselineSet,
+    runSetCheckpoint,
+    serverId,
+    t,
+  ]);
+  const clearBaseline = useCallback(() => {
+    if (isClearingCheckpoint || isSettingCheckpoint) return;
+    const startedBy = actionOwner;
+    setActionError(null);
+    void (async () => {
+      try {
+        await runClearCheckpoint({ serverId, cwd });
+        if (currentDiffMode.current === "checkpoint") onBaselineCleared();
+      } catch (error) {
+        if (currentActionOwner.current === startedBy) {
+          setActionError({
+            owner: startedBy,
+            action: "clear",
+            message:
+              error instanceof Error ? error.message : t("workspace.git.diff.failedClearBaseline"),
+          });
+        }
+      }
+    })();
+  }, [
+    actionOwner,
+    cwd,
+    isClearingCheckpoint,
+    isSettingCheckpoint,
+    onBaselineCleared,
+    runClearCheckpoint,
+    serverId,
+    t,
+  ]);
+  return {
+    isSettingCheckpoint,
+    isClearingCheckpoint,
+    actionError: actionError?.owner === actionOwner ? actionError : null,
+    dismissActionError,
+    clearBaseline,
+    setBaseline,
+  };
+}
+
+function useDiffRetryAction(input: {
+  baselineAction: "set" | "clear" | null;
+  onSetBaseline: () => void;
+  onClearBaseline: () => void;
+  onRetryDiff: () => void;
+}): () => void {
+  return useCallback(() => {
+    if (input.baselineAction === "set") {
+      input.onSetBaseline();
+      return;
+    }
+    if (input.baselineAction === "clear") {
+      input.onClearBaseline();
+      return;
+    }
+    input.onRetryDiff();
+  }, [input]);
+}
+
+function resolveGitDiffErrorMessage(
+  gitCompare: boolean,
+  diffPayloadError: { message: string } | null | undefined,
+): string | null {
+  return gitCompare ? (diffPayloadError?.message ?? null) : null;
+}
+
+function computeCaptureRetryError(input: {
+  actionError: string | null;
+  diffMode: ChangesCompareMode;
+  diffPayloadError: { message: string } | null | undefined;
+  turnState: string | undefined;
+  unavailableMessage: string;
+  onRetry: () => void;
+  onDismissActionError: () => void;
+}): { message: string; onRetry: () => void; onDismiss?: () => void } | null {
+  if (input.actionError) {
+    return {
+      message: input.actionError,
+      onRetry: input.onRetry,
+      onDismiss: input.onDismissActionError,
+    };
+  }
+  if (isGitCompareMode(input.diffMode) || !input.diffPayloadError) return null;
+  if (input.diffMode === "turn" && input.turnState) {
+    return { message: input.unavailableMessage, onRetry: input.onRetry };
+  }
+  return {
+    message: input.diffPayloadError.message || input.unavailableMessage,
+    onRetry: input.onRetry,
+  };
+}
+
+function isNoTurnsEmptyState(diffMode: ChangesCompareMode, turnState: string | undefined): boolean {
+  return diffMode === "turn" && turnState === "none";
+}
+
 interface DiffModeMenuProps {
-  diffMode: "uncommitted" | "base";
+  diffMode: ChangesCompareMode;
   committedDescription?: string;
   testIDPrefix?: string;
+  checkpointsEnabled?: boolean;
+  hasCheckpointBaseline?: boolean;
+  turnDiffsEnabled?: boolean;
+  hasFocusedAgent?: boolean;
   onSelectUncommitted: () => void;
   onSelectBase: () => void;
+  onSelectCheckpoint?: () => void;
+  onSelectTurn?: () => void;
+}
+
+function diffModeTriggerLabel(
+  diffMode: ChangesCompareMode,
+  labels: {
+    uncommitted: string;
+    committed: string;
+    sinceBaseline: string;
+    latestTurn: string;
+  },
+): string {
+  if (diffMode === "turn") return labels.latestTurn;
+  if (diffMode === "checkpoint") return labels.sinceBaseline;
+  return diffMode === "uncommitted" ? labels.uncommitted : labels.committed;
 }
 
 export function DiffModeMenu({
   diffMode,
   committedDescription,
   testIDPrefix = "changes-diff",
+  checkpointsEnabled = false,
+  hasCheckpointBaseline = false,
+  turnDiffsEnabled = false,
+  hasFocusedAgent = false,
   onSelectUncommitted,
   onSelectBase,
+  onSelectCheckpoint,
+  onSelectTurn,
 }: DiffModeMenuProps) {
   const { t } = useTranslation();
   const uncommittedLabel = t("workspace.git.diff.uncommitted");
   const committedLabel = t("workspace.git.diff.committed");
+  const sinceBaselineLabel = t("workspace.git.diff.sinceBaseline");
+  const latestTurnLabel = t("workspace.git.diff.latestTurn");
   return (
     <DropdownMenu>
       <DropdownMenuTrigger
@@ -316,7 +523,12 @@ export function DiffModeMenu({
           return (
             <>
               <Text style={toolbarLabelTriggerTextStyle(highlighted)} numberOfLines={1}>
-                {diffMode === "uncommitted" ? uncommittedLabel : committedLabel}
+                {diffModeTriggerLabel(diffMode, {
+                  uncommitted: uncommittedLabel,
+                  committed: committedLabel,
+                  sinceBaseline: sinceBaselineLabel,
+                  latestTurn: latestTurnLabel,
+                })}
               </Text>
               <ToolbarLabelTriggerIcon>
                 <ThemedChevronDown size={12} uniProps={extraMutedIconColorMapping} />
@@ -342,6 +554,39 @@ export function DiffModeMenu({
         >
           {committedLabel}
         </DropdownMenuItem>
+        {checkpointsEnabled || turnDiffsEnabled ? (
+          <>
+            <DropdownMenuSeparator />
+            {checkpointsEnabled ? (
+              <DropdownMenuItem
+                testID={`${testIDPrefix}-mode-checkpoint`}
+                selected={diffMode === "checkpoint"}
+                disabled={!hasCheckpointBaseline}
+                description={
+                  hasCheckpointBaseline
+                    ? undefined
+                    : t("workspace.git.diff.sinceBaselineNoBaselineDescription")
+                }
+                onSelect={onSelectCheckpoint}
+              >
+                {sinceBaselineLabel}
+              </DropdownMenuItem>
+            ) : null}
+            {turnDiffsEnabled ? (
+              <DropdownMenuItem
+                testID={`${testIDPrefix}-mode-turn`}
+                selected={diffMode === "turn"}
+                disabled={!hasFocusedAgent}
+                description={
+                  hasFocusedAgent ? undefined : t("workspace.git.diff.latestTurnNoAgentDescription")
+                }
+                onSelect={onSelectTurn}
+              >
+                {latestTurnLabel}
+              </DropdownMenuItem>
+            ) : null}
+          </>
+        ) : null}
       </DropdownMenuContent>
     </DropdownMenu>
   );
@@ -357,6 +602,32 @@ interface ChangesToolbarRefreshAction {
 interface ChangesToolbarInlineDiffToggle {
   value: boolean;
   onToggle: () => void;
+}
+
+interface ChangesToolbarBaselineActions {
+  hasBaseline: boolean;
+  isSetting: boolean;
+  isClearing: boolean;
+  onSet: () => void;
+  onClear: () => void;
+}
+
+function buildBaselineToolbarActions(input: {
+  enabled: boolean;
+  hasBaseline: boolean;
+  isSetting: boolean;
+  isClearing: boolean;
+  onSet: () => void;
+  onClear: () => void;
+}): ChangesToolbarBaselineActions | null {
+  if (!input.enabled) return null;
+  return {
+    hasBaseline: input.hasBaseline,
+    isSetting: input.isSetting,
+    isClearing: input.isClearing,
+    onSet: input.onSet,
+    onClear: input.onClear,
+  };
 }
 
 interface ChangesToolbarDiffOptions {
@@ -381,6 +652,7 @@ type ChangesToolbarMode =
       onOpenDiff: () => void;
       inlineDiff: ChangesToolbarInlineDiffToggle | null;
       refresh: ChangesToolbarRefreshAction | null;
+      baseline: ChangesToolbarBaselineActions | null;
     }
   | {
       kind: "diff";
@@ -393,6 +665,7 @@ type ChangesToolbarMode =
       refresh: ChangesToolbarRefreshAction | null;
       treeToggle: { visible: boolean; onToggle: () => void } | null;
       inlineDiff: ChangesToolbarInlineDiffToggle | null;
+      baseline: ChangesToolbarBaselineActions | null;
     };
 
 function buildChangesToolbarMode(input: {
@@ -408,6 +681,7 @@ function buildChangesToolbarMode(input: {
   treeVisible: boolean;
   onOpenDiff: () => void;
   inlineDiff: ChangesToolbarInlineDiffToggle | null;
+  baseline: ChangesToolbarBaselineActions | null;
   onRefresh: () => void;
   onCollapseAll: () => void;
   onExpandAll: () => void;
@@ -426,6 +700,7 @@ function buildChangesToolbarMode(input: {
       onOpenDiff: input.onOpenDiff,
       inlineDiff: input.inlineDiff,
       refresh,
+      baseline: input.baseline,
     };
   }
   const options: ChangesToolbarDiffOptions = {
@@ -456,6 +731,7 @@ function buildChangesToolbarMode(input: {
         ? { visible: input.treeVisible, onToggle: input.onToggleTree }
         : null,
     inlineDiff: input.inlineDiff,
+    baseline: input.baseline,
   };
 }
 
@@ -474,11 +750,17 @@ interface ChangesRepositoryToolbarModel {
 
 interface ChangesComparisonToolbarModel {
   committedDescription?: string;
-  diffMode: "uncommitted" | "base";
+  diffMode: ChangesCompareMode;
+  checkpointsEnabled: boolean;
+  hasCheckpointBaseline: boolean;
+  turnDiffsEnabled: boolean;
+  hasFocusedAgent: boolean;
   mode: ChangesToolbarMode;
   selectedDiffStat: { additions: number; deletions: number } | null;
   onSelectBase: () => void;
   onSelectUncommitted: () => void;
+  onSelectCheckpoint: () => void;
+  onSelectTurn: () => void;
 }
 
 interface ChangesHeaderProps {
@@ -493,12 +775,18 @@ interface BuildChangesHeaderModelInput {
   committedDescription?: string;
   compact: boolean;
   cwd: string;
-  diffMode: "uncommitted" | "base";
+  diffMode: ChangesCompareMode;
+  checkpointsEnabled: boolean;
+  hasCheckpointBaseline: boolean;
+  turnDiffsEnabled: boolean;
+  hasFocusedAgent: boolean;
   gitActions: GitActions;
   mode: ChangesToolbarMode;
   onOpenPullRequest: () => void;
   onSelectBase: () => void;
   onSelectUncommitted: () => void;
+  onSelectCheckpoint: () => void;
+  onSelectTurn: () => void;
   pullRequest: PrHint | null;
   selectedDiffStat: { additions: number; deletions: number } | null;
   serverId: string;
@@ -523,10 +811,16 @@ function buildChangesHeaderModel(input: BuildChangesHeaderModelInput): {
     comparison: {
       committedDescription: input.committedDescription,
       diffMode: input.diffMode,
+      checkpointsEnabled: input.checkpointsEnabled,
+      hasCheckpointBaseline: input.hasCheckpointBaseline,
+      turnDiffsEnabled: input.turnDiffsEnabled,
+      hasFocusedAgent: input.hasFocusedAgent,
       mode: input.mode,
       selectedDiffStat: input.selectedDiffStat,
       onSelectBase: input.onSelectBase,
       onSelectUncommitted: input.onSelectUncommitted,
+      onSelectCheckpoint: input.onSelectCheckpoint,
+      onSelectTurn: input.onSelectTurn,
     },
   };
 }
@@ -726,8 +1020,14 @@ function ChangesComparisonToolbar({
         <DiffModeMenu
           diffMode={model.diffMode}
           committedDescription={model.committedDescription}
+          checkpointsEnabled={model.checkpointsEnabled}
+          hasCheckpointBaseline={model.hasCheckpointBaseline}
+          turnDiffsEnabled={model.turnDiffsEnabled}
+          hasFocusedAgent={model.hasFocusedAgent}
           onSelectUncommitted={model.onSelectUncommitted}
           onSelectBase={model.onSelectBase}
+          onSelectCheckpoint={model.onSelectCheckpoint}
+          onSelectTurn={model.onSelectTurn}
         />
         {model.selectedDiffStat ? (
           <DiffStat
@@ -922,8 +1222,45 @@ function ChangesOptionsMenu({ mode, compact }: { mode: ChangesOptionsMenuMode; c
       </ToolbarButton>
       <DropdownMenuContent align="end" width={240} testID="changes-options-menu-content">
         {content}
+        {mode.baseline ? (
+          <>
+            <DropdownMenuSeparator />
+            <BaselineMenuItems actions={mode.baseline} />
+          </>
+        ) : null}
       </DropdownMenuContent>
     </DropdownMenu>
+  );
+}
+
+function BaselineMenuItems({ actions }: { actions: ChangesToolbarBaselineActions }) {
+  const { t } = useTranslation();
+  const pending = actions.isSetting || actions.isClearing;
+  return (
+    <>
+      <DropdownMenuItem
+        disabled={pending}
+        closeOnSelect={false}
+        testID="changes-set-baseline"
+        onSelect={actions.onSet}
+      >
+        {actions.isSetting
+          ? t("workspace.git.diff.settingBaseline")
+          : t("workspace.git.diff.setBaseline")}
+      </DropdownMenuItem>
+      {actions.hasBaseline ? (
+        <DropdownMenuItem
+          disabled={pending}
+          closeOnSelect={false}
+          testID="changes-clear-baseline"
+          onSelect={actions.onClear}
+        >
+          {actions.isClearing
+            ? t("workspace.git.diff.clearingBaseline")
+            : t("workspace.git.diff.clearBaseline")}
+        </DropdownMenuItem>
+      ) : null}
+    </>
   );
 }
 
@@ -1037,19 +1374,33 @@ const ThemedRotateCw = withUnistyles(RotateCw);
 
 function computeEmptyMessage(
   hideWhitespace: boolean,
-  diffMode: "uncommitted" | "base",
+  diffMode: ChangesCompareMode,
+  turnState: string | undefined,
+  noTurns: boolean,
   baseRefLabel: string,
   labels: {
     hiddenWhitespace: string;
     uncommitted: string;
     againstBase: (baseRefLabel: string) => string;
+    sinceBaseline: string;
+    noTurns: string;
+    activeTurn: string;
+    completedTurn: string;
   },
 ): string {
+  if (diffMode === "turn") {
+    if (noTurns) return labels.noTurns;
+    if (hideWhitespace) return labels.hiddenWhitespace;
+    return turnState === "active" ? labels.activeTurn : labels.completedTurn;
+  }
   if (hideWhitespace) {
     return labels.hiddenWhitespace;
   }
   if (diffMode === "uncommitted") {
     return labels.uncommitted;
+  }
+  if (diffMode === "checkpoint") {
+    return labels.sinceBaseline;
   }
   return labels.againstBase(baseRefLabel);
 }
@@ -1064,6 +1415,7 @@ interface DiffBodyContentProps {
   hasChanges: boolean;
   emptyMessage: string;
   emptyAction: ChangesEmptyAction | null;
+  retryError: { message: string; onRetry: () => void; onDismiss?: () => void } | null;
   children: ReactElement;
   checkingRepositoryLabel: string;
   notRepositoryLabel: string;
@@ -1079,6 +1431,7 @@ function DiffBodyContent({
   hasChanges,
   emptyMessage,
   emptyAction,
+  retryError,
   children,
   checkingRepositoryLabel,
   notRepositoryLabel,
@@ -1110,6 +1463,16 @@ function DiffBodyContent({
       <View style={styles.loadingContainer}>
         <ThemedLoadingSpinner size="large" uniProps={foregroundMutedIconColorMapping} />
       </View>
+    );
+  }
+  if (retryError) {
+    return (
+      <PullRequestPaneError
+        testID="changes-retry-error"
+        message={retryError.message}
+        onRetry={retryError.onRetry}
+        onDismiss={retryError.onDismiss}
+      />
     );
   }
   if (diffTooLarge) {
@@ -1165,16 +1528,24 @@ interface ChangesEmptyAction {
 
 function computeChangesEmptyAction(input: {
   hideWhitespace: boolean;
-  diffMode: "uncommitted" | "base";
+  diffMode: ChangesCompareMode;
+  noTurns: boolean;
   status: CheckoutStatusPayload | null;
   seeUncommittedLabel: string;
   seeCommittedLabel: string;
   selectUncommitted: () => void;
   selectBase: () => void;
 }): ChangesEmptyAction | null {
-  if (input.hideWhitespace || !input.status?.isGit) {
+  if (!input.status?.isGit) {
     return null;
   }
+  if (input.diffMode === "turn" && input.noTurns) {
+    if ((input.status.aheadBehind?.ahead ?? 0) > 0 && !input.status.isDirty) {
+      return { label: input.seeCommittedLabel, onPress: input.selectBase };
+    }
+    return { label: input.seeUncommittedLabel, onPress: input.selectUncommitted };
+  }
+  if (input.hideWhitespace || !isGitCompareMode(input.diffMode)) return null;
   if (input.diffMode === "base" && input.status.isDirty) {
     return { label: input.seeUncommittedLabel, onPress: input.selectUncommitted };
   }
@@ -1559,13 +1930,35 @@ function useDiffTabNavigation({
   };
 }
 
+function useChangesAgentId(
+  serverId: string,
+  workspaceId: string | null | undefined,
+): string | null {
+  const workspaceKey = useMemo(
+    () => (workspaceId ? buildWorkspaceTabPersistenceKey({ serverId, workspaceId }) : null),
+    [serverId, workspaceId],
+  );
+  const workspaceLayout = useWorkspaceLayoutStore((state) =>
+    workspaceKey ? (state.layoutByWorkspace[workspaceKey] ?? null) : null,
+  );
+  const explorerSidebarPaneId = useWorkspaceLayoutStore((state) =>
+    workspaceKey ? selectExplorerSidebarPaneId(state, workspaceKey) : null,
+  );
+  const lastSelectedAgentId = useWorkspaceLayoutStore((state) =>
+    workspaceKey ? (state.lastSelectedAgentIdByWorkspace[workspaceKey] ?? null) : null,
+  );
+  return useMemo(
+    () => getChangesAgentId(workspaceLayout, explorerSidebarPaneId, lastSelectedAgentId),
+    [explorerSidebarPaneId, lastSelectedAgentId, workspaceLayout],
+  );
+}
+
 export function ChangesSurface({
   serverId,
   workspaceId,
   cwd,
   enabled,
   presentation = "combined",
-  modeScope,
   focusPath,
   focusRequestId,
   onOpenFile,
@@ -1579,6 +1972,7 @@ export function ChangesSurface({
   const { preferences, updatePreferences } = useChangesPreferences();
   const { t } = useTranslation();
   const isMobile = useIsCompactFormFactor();
+  const changesAgentId = useChangesAgentId(serverId, workspaceId);
   const canUseSplitLayout = isWeb && !isMobile;
   const instanceState = changesState ?? defaultChangesState;
   const updateState = onStateChange ?? noopStateChange;
@@ -1656,6 +2050,9 @@ export function ChangesSurface({
     });
   }, [cwd, isRefreshing, runRefresh, serverId, t, toast]);
 
+  const checkpointsEnabled = useHostFeature(serverId, "checkoutCheckpoints");
+  const turnDiffsEnabled = useHostFeature(serverId, "turnDiffs");
+  const [queryScope, setQueryScope] = useState(0);
   const {
     status,
     isStatusLoading,
@@ -1667,9 +2064,13 @@ export function ChangesSurface({
     diffMode,
     selectUncommitted: handleSelectUncommitted,
     selectBase: handleSelectBase,
+    selectDerivedGit: handleSelectDerivedGit,
+    selectCheckpoint: handleSelectCheckpoint,
+    selectTurn: handleSelectTurn,
     files,
     diffPayloadError,
     diffTooLarge,
+    turnState,
     isDiffLoading,
     reviewActions,
     reviewAttachment,
@@ -1679,14 +2080,38 @@ export function ChangesSurface({
     cwd,
     ignoreWhitespace: preferences.hideWhitespace,
     enabled: enabled !== false,
-    modeScope,
+    queryScope: String(queryScope),
+    focusedAgentId: changesAgentId,
   });
+  const gitCompare = isGitCompareMode(diffMode);
+  const hasCheckpointBaseline = Boolean(status?.checkpointBaseline);
   usePublishWorkingDiffAttachment({
     serverId,
     workspaceId: workspaceId ?? undefined,
     cwd,
     attachment: reviewAttachment,
     enabled: true,
+  });
+  const {
+    isSettingCheckpoint,
+    isClearingCheckpoint,
+    actionError: baselineActionError,
+    dismissActionError: dismissBaselineActionError,
+    clearBaseline: handleClearBaseline,
+    setBaseline: handleSetBaseline,
+  } = useBaselineActions({
+    serverId,
+    cwd,
+    diffMode,
+    onBaselineSet: handleSelectCheckpoint,
+    onBaselineCleared: handleSelectDerivedGit,
+  });
+  const handleRetryDiff = useCallback(() => setQueryScope((current) => current + 1), []);
+  const handleRetryError = useDiffRetryAction({
+    baselineAction: baselineActionKind(baselineActionError),
+    onSetBaseline: handleSetBaseline,
+    onClearBaseline: handleClearBaseline,
+    onRetryDiff: handleRetryDiff,
   });
   const {
     status: pullRequestStatus,
@@ -1870,7 +2295,29 @@ export function ChangesSurface({
     () => updateCollapsedFilePaths([]),
     [updateCollapsedFilePaths],
   );
-  const diffErrorMessage = diffPayloadError?.message ?? null;
+  const diffErrorMessage = resolveGitDiffErrorMessage(gitCompare, diffPayloadError);
+  const noTurns = isNoTurnsEmptyState(diffMode, turnState);
+  const retryError = useMemo(
+    () =>
+      computeCaptureRetryError({
+        actionError: baselineActionError?.message ?? null,
+        diffMode,
+        diffPayloadError,
+        turnState,
+        unavailableMessage: t("workspace.git.diff.turnDiffUnavailable"),
+        onRetry: handleRetryError,
+        onDismissActionError: dismissBaselineActionError,
+      }),
+    [
+      baselineActionError?.message,
+      diffMode,
+      diffPayloadError,
+      dismissBaselineActionError,
+      handleRetryError,
+      t,
+      turnState,
+    ],
+  );
   const prErrorMessage = computePrErrorMessage(githubFeaturesEnabled, prPayloadError);
   const baseRefLabel = useMemo(
     () => computeBaseRefLabel(baseRef, t("workspace.git.diff.base")),
@@ -1885,14 +2332,26 @@ export function ChangesSurface({
     () => computeCommittedDiffDescription(branchLabel, baseRefLabel),
     [baseRefLabel, branchLabel],
   );
-  const emptyMessage = computeEmptyMessage(preferences.hideWhitespace, diffMode, baseRefLabel, {
-    hiddenWhitespace: t("workspace.git.diff.emptyHiddenWhitespace"),
-    uncommitted: t("workspace.git.diff.emptyUncommitted"),
-    againstBase: (label) => t("workspace.git.diff.emptyAgainstBase", { baseRef: label }),
-  });
+  const emptyMessage = computeEmptyMessage(
+    preferences.hideWhitespace,
+    diffMode,
+    turnState,
+    noTurns,
+    baseRefLabel,
+    {
+      hiddenWhitespace: t("workspace.git.diff.emptyHiddenWhitespace"),
+      uncommitted: t("workspace.git.diff.emptyUncommitted"),
+      againstBase: (label) => t("workspace.git.diff.emptyAgainstBase", { baseRef: label }),
+      sinceBaseline: t("workspace.git.diff.emptySinceBaseline"),
+      noTurns: t("workspace.git.diff.emptyNoTurns"),
+      activeTurn: t("workspace.git.diff.emptyActiveTurn"),
+      completedTurn: t("workspace.git.diff.emptyCompletedTurn"),
+    },
+  );
   const emptyAction = computeChangesEmptyAction({
     hideWhitespace: preferences.hideWhitespace,
     diffMode,
+    noTurns,
     status,
     seeUncommittedLabel: t("workspace.git.diff.seeUncommittedChanges"),
     seeCommittedLabel: t("workspace.git.diff.seeCommittedChanges"),
@@ -1911,6 +2370,7 @@ export function ChangesSurface({
       hasChanges={hasChanges}
       emptyMessage={emptyMessage}
       emptyAction={emptyAction}
+      retryError={retryError}
       checkingRepositoryLabel={t("workspace.git.diff.checkingRepository")}
       notRepositoryLabel={t("workspace.git.diff.notRepository")}
     >
@@ -1955,6 +2415,14 @@ export function ChangesSurface({
         inlineDiff: !isMobile
           ? { value: preferences.inlineDiff, onToggle: handleToggleInlineDiff }
           : null,
+        baseline: buildBaselineToolbarActions({
+          enabled: checkpointsEnabled,
+          hasBaseline: hasCheckpointBaseline,
+          isSetting: isSettingCheckpoint,
+          isClearing: isClearingCheckpoint,
+          onSet: handleSetBaseline,
+          onClear: handleClearBaseline,
+        }),
         onRefresh: handleRefresh,
         onCollapseAll: handleCollapseAllFiles,
         onExpandAll: handleExpandAllFiles,
@@ -1971,6 +2439,8 @@ export function ChangesSurface({
       handleCollapseAllFiles,
       handleExpandAllFiles,
       handleOpenDiff,
+      handleClearBaseline,
+      handleSetBaseline,
       handleToggleInlineDiff,
       handleRefresh,
       handleToggleDesktopTree,
@@ -1978,11 +2448,15 @@ export function ChangesSurface({
       handleToggleLayout,
       handleToggleWrapLines,
       hasChanges,
+      hasCheckpointBaseline,
+      checkpointsEnabled,
+      isClearingCheckpoint,
       preferences.hideWhitespace,
       preferences.inlineDiff,
       preferences.layout,
       isMobile,
       isRefreshing,
+      isSettingCheckpoint,
       presentation,
       refreshSupported,
       wrapLines,
@@ -1996,11 +2470,17 @@ export function ChangesSurface({
         compact: isMobile,
         cwd,
         diffMode,
+        checkpointsEnabled,
+        hasCheckpointBaseline,
+        turnDiffsEnabled,
+        hasFocusedAgent: changesAgentId !== null,
         gitActions,
         mode: toolbarMode,
         onOpenPullRequest: handleOpenPullRequest,
         onSelectBase: handleSelectBase,
         onSelectUncommitted: handleSelectUncommitted,
+        onSelectCheckpoint: handleSelectCheckpoint,
+        onSelectTurn: handleSelectTurn,
         pullRequest: selectPrHintFromStatus(pullRequestStatus, forge),
         selectedDiffStat,
         serverId,
@@ -2008,19 +2488,25 @@ export function ChangesSurface({
       }),
     [
       committedDiffDescription,
+      changesAgentId,
+      checkpointsEnabled,
       currentBranchName,
       cwd,
       diffMode,
       gitActions,
       handleOpenPullRequest,
       handleSelectBase,
+      handleSelectCheckpoint,
+      handleSelectTurn,
       handleSelectUncommitted,
+      hasCheckpointBaseline,
       isMobile,
       forge,
       pullRequestStatus,
       selectedDiffStat,
       serverId,
       toolbarMode,
+      turnDiffsEnabled,
       workspaceId,
     ],
   );

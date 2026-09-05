@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
+import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import { queryClient as appQueryClient } from "@/data/query-client";
 import { useSessionStore } from "@/stores/session-store";
 import {
@@ -28,6 +28,26 @@ function createDeferred<T>() {
 describe("checkout-git-actions-store", () => {
   const serverId = "server-1";
   const cwd = "/tmp/repo/worktrees/feature";
+  type CheckoutActionPayload = Awaited<ReturnType<DaemonClient["checkoutCommit"]>>;
+
+  function installClient(): DaemonClient {
+    const client = new DaemonClient({
+      url: "ws://127.0.0.1:1",
+      clientId: "checkout-git-actions-store-test",
+      clientType: "browser",
+    });
+    useSessionStore.getState().initializeSession(serverId, client);
+    return client;
+  }
+
+  function checkoutActionPayload(errorMessage?: string): CheckoutActionPayload {
+    return {
+      cwd,
+      success: errorMessage === undefined,
+      error: errorMessage ? { code: "UNKNOWN", message: errorMessage } : null,
+      requestId: "request-1",
+    };
+  }
 
   beforeEach(() => {
     vi.useFakeTimers();
@@ -44,18 +64,9 @@ describe("checkout-git-actions-store", () => {
   });
 
   it("shares pending state per checkout and de-dupes in-flight calls", async () => {
-    const deferred = createDeferred<unknown>();
-    const client = {
-      checkoutCommit: vi.fn(() => deferred.promise),
-    };
-
-    useSessionStore.setState((state) => ({
-      ...state,
-      sessions: {
-        ...state.sessions,
-        [serverId]: { client } as unknown as (typeof state.sessions)[string],
-      },
-    }));
+    const deferred = createDeferred<CheckoutActionPayload>();
+    const client = installClient();
+    vi.spyOn(client, "checkoutCommit").mockImplementation(() => deferred.promise);
 
     const store = useCheckoutGitActionsStore.getState();
 
@@ -64,7 +75,7 @@ describe("checkout-git-actions-store", () => {
 
     expect(store.getStatus({ serverId, cwd, actionId: "commit" })).toBe("pending");
 
-    deferred.resolve({});
+    deferred.resolve(checkoutActionPayload());
     await Promise.all([first, second]);
 
     expect(store.getStatus({ serverId, cwd, actionId: "commit" })).toBe("success");
@@ -75,23 +86,15 @@ describe("checkout-git-actions-store", () => {
 
   it("runs pull then push sequentially for pull-and-push", async () => {
     const order: string[] = [];
-    const client = {
-      checkoutPull: vi.fn(async () => {
-        order.push("pull");
-        return {};
-      }),
-      checkoutPush: vi.fn(async () => {
-        order.push("push");
-        return {};
-      }),
-    };
-    useSessionStore.setState((state) => ({
-      ...state,
-      sessions: {
-        ...state.sessions,
-        [serverId]: { client } as unknown as (typeof state.sessions)[string],
-      },
-    }));
+    const client = installClient();
+    vi.spyOn(client, "checkoutPull").mockImplementation(async () => {
+      order.push("pull");
+      return checkoutActionPayload();
+    });
+    vi.spyOn(client, "checkoutPush").mockImplementation(async () => {
+      order.push("push");
+      return checkoutActionPayload();
+    });
 
     await useCheckoutGitActionsStore.getState().pullAndPush({ serverId, cwd });
 
@@ -102,38 +105,25 @@ describe("checkout-git-actions-store", () => {
   });
 
   it("does not push when pull fails for pull-and-push", async () => {
-    const client = {
-      checkoutPull: vi.fn(async () => ({ error: { message: "pull conflict" } })),
-      checkoutPush: vi.fn(async () => ({})),
-    };
-    useSessionStore.setState((state) => ({
-      ...state,
-      sessions: {
-        ...state.sessions,
-        [serverId]: { client } as unknown as (typeof state.sessions)[string],
-      },
-    }));
+    const client = installClient();
+    vi.spyOn(client, "checkoutPull").mockResolvedValue(checkoutActionPayload("pull conflict"));
+    const checkoutPush = vi
+      .spyOn(client, "checkoutPush")
+      .mockResolvedValue(checkoutActionPayload());
 
     await expect(
       useCheckoutGitActionsStore.getState().pullAndPush({ serverId, cwd }),
     ).rejects.toThrow("pull conflict");
+    expect(checkoutPush).not.toHaveBeenCalled();
     expect(
       useCheckoutGitActionsStore.getState().getStatus({ serverId, cwd, actionId: "pull-and-push" }),
     ).toBe("idle");
   });
 
   it("surfaces push errors from pull-and-push after a successful pull", async () => {
-    const client = {
-      checkoutPull: vi.fn(async () => ({})),
-      checkoutPush: vi.fn(async () => ({ error: { message: "push rejected" } })),
-    };
-    useSessionStore.setState((state) => ({
-      ...state,
-      sessions: {
-        ...state.sessions,
-        [serverId]: { client } as unknown as (typeof state.sessions)[string],
-      },
-    }));
+    const client = installClient();
+    vi.spyOn(client, "checkoutPull").mockResolvedValue(checkoutActionPayload());
+    vi.spyOn(client, "checkoutPush").mockResolvedValue(checkoutActionPayload("push rejected"));
 
     await expect(
       useCheckoutGitActionsStore.getState().pullAndPush({ serverId, cwd }),
@@ -144,36 +134,24 @@ describe("checkout-git-actions-store", () => {
   });
 
   it("refreshes git and GitHub state and reports success", async () => {
-    const client = {
-      checkoutRefresh: vi.fn(async () => ({ success: true, error: null })),
-    };
-    useSessionStore.setState((state) => ({
-      ...state,
-      sessions: {
-        ...state.sessions,
-        [serverId]: { client } as unknown as (typeof state.sessions)[string],
-      },
-    }));
+    const client = installClient();
+    const checkoutRefresh = vi
+      .spyOn(client, "checkoutRefresh")
+      .mockResolvedValue(checkoutActionPayload());
 
     await useCheckoutGitActionsStore.getState().refresh({ serverId, cwd });
 
-    expect(client.checkoutRefresh).toHaveBeenCalledWith(cwd);
+    expect(checkoutRefresh).toHaveBeenCalledWith(cwd);
     expect(
       useCheckoutGitActionsStore.getState().getStatus({ serverId, cwd, actionId: "refresh" }),
     ).toBe("success");
   });
 
   it("surfaces a refresh error and returns to idle", async () => {
-    const client = {
-      checkoutRefresh: vi.fn(async () => ({ error: { message: "not a git repository" } })),
-    };
-    useSessionStore.setState((state) => ({
-      ...state,
-      sessions: {
-        ...state.sessions,
-        [serverId]: { client } as unknown as (typeof state.sessions)[string],
-      },
-    }));
+    const client = installClient();
+    vi.spyOn(client, "checkoutRefresh").mockResolvedValue(
+      checkoutActionPayload("not a git repository"),
+    );
 
     await expect(useCheckoutGitActionsStore.getState().refresh({ serverId, cwd })).rejects.toThrow(
       "not a git repository",
@@ -183,16 +161,58 @@ describe("checkout-git-actions-store", () => {
     ).toBe("idle");
   });
 
-  it("discards selected paths through the shared checkout action workflow", async () => {
-    const checkoutDiscardChanges = vi.fn(async () => ({ success: true, error: null }));
-    const client = { checkoutDiscardChanges };
-    useSessionStore.setState((state) => ({
-      ...state,
-      sessions: {
-        ...state.sessions,
-        [serverId]: { client } as unknown as (typeof state.sessions)[string],
+  it("tracks a clear-baseline RPC through pending and success", async () => {
+    const deferred = createDeferred<Awaited<ReturnType<DaemonClient["clearCheckoutCheckpoint"]>>>();
+    const client = installClient();
+    const clearCheckoutCheckpoint = vi
+      .spyOn(client, "clearCheckoutCheckpoint")
+      .mockImplementation(() => deferred.promise);
+
+    const clear = useCheckoutGitActionsStore.getState().clearCheckpoint({ serverId, cwd });
+    expect(
+      useCheckoutGitActionsStore
+        .getState()
+        .getStatus({ serverId, cwd, actionId: "clear-checkpoint" }),
+    ).toBe("pending");
+
+    deferred.resolve({ cwd, success: true, error: null, requestId: "request-1" });
+    await clear;
+
+    expect(clearCheckoutCheckpoint).toHaveBeenCalledWith(cwd);
+    expect(
+      useCheckoutGitActionsStore
+        .getState()
+        .getStatus({ serverId, cwd, actionId: "clear-checkpoint" }),
+    ).toBe("success");
+  });
+
+  it("surfaces a clear-baseline error and returns to idle", async () => {
+    const client = installClient();
+    vi.spyOn(client, "clearCheckoutCheckpoint").mockResolvedValue({
+      cwd,
+      success: false,
+      error: {
+        code: "UNKNOWN",
+        message: "baseline clear failed",
       },
-    }));
+      requestId: "request-1",
+    });
+
+    await expect(
+      useCheckoutGitActionsStore.getState().clearCheckpoint({ serverId, cwd }),
+    ).rejects.toThrow("baseline clear failed");
+    expect(
+      useCheckoutGitActionsStore
+        .getState()
+        .getStatus({ serverId, cwd, actionId: "clear-checkpoint" }),
+    ).toBe("idle");
+  });
+
+  it("discards selected paths through the shared checkout action workflow", async () => {
+    const client = installClient();
+    const checkoutDiscardChanges = vi
+      .spyOn(client, "checkoutDiscardChanges")
+      .mockResolvedValue(checkoutActionPayload());
 
     await useCheckoutGitActionsStore
       .getState()
@@ -222,12 +242,14 @@ describe("checkout-git-actions-store", () => {
   ] as const) {
     it(`enables PR auto-merge through the ${rpc.label} RPC`, async () => {
       const setAutoMerge = vi.fn(async () => ({
+        cwd,
         enabled: true,
         success: true,
         error: null,
+        requestId: "request-1",
       }));
-      const client = { [rpc.method]: setAutoMerge };
-      useSessionStore.getState().initializeSession(serverId, client as unknown as DaemonClient);
+      const client = installClient();
+      vi.spyOn(client, rpc.method).mockImplementation(setAutoMerge);
       useSessionStore.getState().updateSessionServerInfo(serverId, {
         serverId,
         hostname: null,
@@ -252,12 +274,14 @@ describe("checkout-git-actions-store", () => {
 
     it(`disables PR auto-merge through the ${rpc.label} RPC`, async () => {
       const setAutoMerge = vi.fn(async () => ({
+        cwd,
         enabled: false,
         success: true,
         error: null,
+        requestId: "request-1",
       }));
-      const client = { [rpc.method]: setAutoMerge };
-      useSessionStore.getState().initializeSession(serverId, client as unknown as DaemonClient);
+      const client = installClient();
+      vi.spyOn(client, rpc.method).mockImplementation(setAutoMerge);
       useSessionStore.getState().updateSessionServerInfo(serverId, {
         serverId,
         hostname: null,
@@ -277,14 +301,16 @@ describe("checkout-git-actions-store", () => {
   }
 
   it("does not call PR auto-merge RPCs when the daemon lacks the feature flag", async () => {
-    const client = {
-      checkoutForgeSetAutoMerge: vi.fn(async () => ({
+    const client = installClient();
+    const checkoutForgeSetAutoMerge = vi
+      .spyOn(client, "checkoutForgeSetAutoMerge")
+      .mockResolvedValue({
+        cwd,
         enabled: true,
         success: true,
         error: null,
-      })),
-    };
-    useSessionStore.getState().initializeSession(serverId, client as unknown as DaemonClient);
+        requestId: "request-1",
+      });
     useSessionStore.getState().updateSessionServerInfo(serverId, {
       serverId,
       hostname: null,
@@ -296,7 +322,7 @@ describe("checkout-git-actions-store", () => {
       useCheckoutGitActionsStore.getState().enablePrAutoMerge({ serverId, cwd, method: "merge" }),
     ).rejects.toThrow("Update the host to use auto-merge actions.");
 
-    expect(client.checkoutForgeSetAutoMerge).not.toHaveBeenCalled();
+    expect(checkoutForgeSetAutoMerge).not.toHaveBeenCalled();
     expect(
       useCheckoutGitActionsStore
         .getState()
