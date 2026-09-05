@@ -1,46 +1,22 @@
 import { describe, expect, it } from "vitest";
 import type { StateStorage } from "zustand/middleware";
 import type { ParsedDiffFile } from "@/git/use-diff-query";
-import type { GitCompareMode } from "@/git/compare-mode";
 import { createValidatedPersistStorage } from "@/storage/validated-persist-storage";
-import {
-  buildReviewAttachmentSnapshot,
-  buildCompareSelectionScopeKey,
-  buildReviewDraftKey,
-  selectDiffModeOverride,
-} from "./store";
+import { buildReviewAttachmentSnapshot, buildReviewDraftKey } from "./store";
 import {
   addCommentToState,
   clearReviewInState,
   deleteCommentFromState,
-  type DiffModeOverride,
-  expireStaleDiffModeOverridesInState,
   normalizePersistedState,
-  resetCheckpointSelectionsInState,
-  resetUnsupportedCaptureSelectionsInState,
-  resolveCompareSelection,
   type ReviewDraftComment,
   type ReviewDraftStoreState,
   serializeReviewDraftState,
   SerializedReviewDraftStateSchema,
-  setDiffModeOverrideInState,
   updateCommentInState,
 } from "./state";
 
 function emptyState(): ReviewDraftStoreState {
-  return { drafts: {}, diffModeOverrides: {} };
-}
-
-function makeOverride(input: {
-  mode: GitCompareMode;
-  isDirtyAtSelection: boolean;
-}): DiffModeOverride {
-  return {
-    serverId: "server-1",
-    cwd: "/repo",
-    selection: { kind: input.mode },
-    isDirtyAtSelection: input.isDirtyAtSelection,
-  };
+  return { drafts: {} };
 }
 
 function makeComment(overrides: Partial<ReviewDraftComment> = {}): ReviewDraftComment {
@@ -132,27 +108,6 @@ describe("buildReviewDraftKey", () => {
     ).toBe("review:server=local:cwd=%2Frepo:mode=base:base=main:ignoreWhitespace=false");
   });
 
-  it("scopes compare selections by server, workspace-or-cwd, and surface", () => {
-    const scope = buildCompareSelectionScopeKey({
-      serverId: "local",
-      workspaceId: "workspace-1",
-      cwd: "/repo",
-      surface: "right-sidebar",
-    });
-
-    expect(scope).toBe(
-      "compare-selection:server=local:workspace=workspace-1:surface=right-sidebar",
-    );
-    expect(
-      buildCompareSelectionScopeKey({
-        serverId: "local",
-        workspaceId: null,
-        cwd: "/repo/",
-        surface: "right-sidebar",
-      }),
-    ).toBe("compare-selection:server=local:cwd=%2Frepo:surface=right-sidebar");
-  });
-
   it("isolates capture drafts by snapshot", () => {
     const checkpoint = buildReviewDraftKey({
       serverId: "local",
@@ -196,7 +151,6 @@ describe("normalizePersistedState", () => {
     const normalized = normalizePersistedState(stored?.state);
 
     expect(normalized.drafts["review:key"]).toEqual([makeComment()]);
-    expect(normalized.diffModeOverrides).toEqual({});
     expect(backing.values.has("@paseo:review-draft-store")).toBe(true);
   });
 
@@ -223,326 +177,25 @@ describe("normalizePersistedState", () => {
       },
     });
 
-    expect(normalized.diffModeOverrides).toEqual({});
     expect(normalized.drafts).toEqual({});
   });
 
   it("returns empty state for null, non-object, or malformed inputs", () => {
-    expect(normalizePersistedState(null)).toEqual({ drafts: {}, diffModeOverrides: {} });
-    expect(normalizePersistedState("nope")).toEqual({ drafts: {}, diffModeOverrides: {} });
-    expect(normalizePersistedState({ drafts: [] })).toEqual({
-      drafts: {},
-      diffModeOverrides: {},
-    });
+    expect(normalizePersistedState(null)).toEqual({ drafts: {} });
+    expect(normalizePersistedState("nope")).toEqual({ drafts: {} });
+    expect(normalizePersistedState({ drafts: [] })).toEqual({ drafts: {} });
   });
 });
 
 describe("serializeReviewDraftState", () => {
-  it("serialized output does not contain activeModesByScope or diffModeOverrides", () => {
-    const state = setDiffModeOverrideInState(
-      addCommentToState(emptyState(), { key: "review:key", comment: makeComment() }),
-      {
-        scopeKey: "review:scope",
-        override: makeOverride({ mode: "uncommitted", isDirtyAtSelection: true }),
-      },
-    );
+  it("serialized output does not contain the legacy activeModesByScope field", () => {
+    const state = addCommentToState(emptyState(), { key: "review:key", comment: makeComment() });
 
     const serialized = serializeReviewDraftState(state);
 
     expect(Object.keys(serialized)).toEqual(["drafts"]);
     expect("activeModesByScope" in serialized).toBe(false);
-    expect("diffModeOverrides" in serialized).toBe(false);
     expect(serialized.drafts["review:key"]).toHaveLength(1);
-  });
-});
-
-describe("diff mode override", () => {
-  it("keeps the selected override reference stable across unrelated store updates", () => {
-    const scopeKey = "compare-selection:scope";
-    const state = setDiffModeOverrideInState(emptyState(), {
-      scopeKey,
-      override: {
-        serverId: "server-1",
-        cwd: "/repo",
-        selection: { kind: "turn", agentId: "agent-1" },
-      },
-    });
-    const first = selectDiffModeOverride(state, scopeKey);
-
-    expect(selectDiffModeOverride(state, scopeKey)).toBe(first);
-    const withUnrelatedDraft = addCommentToState(state, {
-      key: "review:unrelated",
-      comment: makeComment(),
-    });
-    expect(selectDiffModeOverride(withUnrelatedDraft, scopeKey)).toBe(first);
-  });
-
-  it("returns stable singleton selections when no override exists", () => {
-    const dirty = { override: undefined, hasUncommittedChanges: true };
-    const clean = { override: undefined, hasUncommittedChanges: false };
-
-    expect(resolveCompareSelection(dirty)).toBe(resolveCompareSelection(dirty));
-    expect(resolveCompareSelection(clean)).toBe(resolveCompareSelection(clean));
-  });
-
-  it("keeps Latest turn selected across whitespace and base-ref changes", () => {
-    const selectionScope = buildCompareSelectionScopeKey({
-      serverId: "server-1",
-      workspaceId: "workspace-1",
-      cwd: "/repo",
-      surface: "right-sidebar",
-    });
-    const state = setDiffModeOverrideInState(emptyState(), {
-      scopeKey: selectionScope,
-      override: {
-        serverId: "server-1",
-        cwd: "/repo",
-        selection: { kind: "turn", agentId: "agent-1" },
-      },
-    });
-    const beforePreferences = selectDiffModeOverride(state, selectionScope);
-    const afterPreferencesScope = buildCompareSelectionScopeKey({
-      serverId: "server-1",
-      workspaceId: "workspace-1",
-      cwd: "/repo",
-      surface: "right-sidebar",
-    });
-
-    expect(afterPreferencesScope).toBe(selectionScope);
-    expect(selectDiffModeOverride(state, afterPreferencesScope)).toBe(beforePreferences);
-    expect(
-      buildReviewDraftKey({
-        serverId: "server-1",
-        workspaceId: "workspace-1",
-        cwd: "/repo",
-        mode: "base",
-        baseRef: "release",
-        ignoreWhitespace: true,
-      }),
-    ).not.toBe(
-      buildReviewDraftKey({
-        serverId: "server-1",
-        workspaceId: "workspace-1",
-        cwd: "/repo",
-        mode: "base",
-        baseRef: "main",
-        ignoreWhitespace: false,
-      }),
-    );
-    expect(
-      resolveCompareSelection({ override: beforePreferences, hasUncommittedChanges: false }),
-    ).toEqual({ kind: "turn", agentId: "agent-1" });
-  });
-
-  it("resolves to auto mode from the dirty state when no override exists", () => {
-    expect(resolveCompareSelection({ override: undefined, hasUncommittedChanges: true })).toEqual({
-      kind: "uncommitted",
-    });
-    expect(resolveCompareSelection({ override: undefined, hasUncommittedChanges: false })).toEqual({
-      kind: "base",
-    });
-  });
-
-  it("honors the override while isDirty matches the value at selection, across remounts", () => {
-    const state = setDiffModeOverrideInState(emptyState(), {
-      scopeKey: "review:scope",
-      override: makeOverride({ mode: "base", isDirtyAtSelection: true }),
-    });
-
-    // Resolution is a plain store read, so it gives the same answer on every (re)mount.
-    const override = state.diffModeOverrides["review:scope"];
-    expect(resolveCompareSelection({ override, hasUncommittedChanges: true })).toEqual({
-      kind: "base",
-    });
-  });
-
-  it("masks a stale override before its expiry lands", () => {
-    const state = setDiffModeOverrideInState(emptyState(), {
-      scopeKey: "review:scope",
-      override: makeOverride({ mode: "uncommitted", isDirtyAtSelection: true }),
-    });
-
-    const override = state.diffModeOverrides["review:scope"];
-    expect(resolveCompareSelection({ override, hasUncommittedChanges: false })).toEqual({
-      kind: "base",
-    });
-  });
-
-  it("expires overrides for the checkout whose dirty state flipped, keeping the rest", () => {
-    let state = setDiffModeOverrideInState(emptyState(), {
-      scopeKey: "review:scope-a",
-      override: makeOverride({ mode: "base", isDirtyAtSelection: true }),
-    });
-    state = setDiffModeOverrideInState(state, {
-      scopeKey: "review:scope-b",
-      override: makeOverride({ mode: "uncommitted", isDirtyAtSelection: false }),
-    });
-    state = setDiffModeOverrideInState(state, {
-      scopeKey: "review:scope-other",
-      override: {
-        serverId: "server-2",
-        cwd: "/other",
-        selection: { kind: "base" },
-        isDirtyAtSelection: true,
-      },
-    });
-
-    const next = expireStaleDiffModeOverridesInState(state, {
-      serverId: "server-1",
-      cwd: "/repo",
-      isDirty: false,
-    });
-
-    expect(next.diffModeOverrides["review:scope-a"]).toBeUndefined();
-    expect(next.diffModeOverrides["review:scope-b"]).toBeDefined();
-    expect(next.diffModeOverrides["review:scope-other"]).toBeDefined();
-  });
-
-  it("does not resurrect an expired override when the dirty state flips back", () => {
-    let state = setDiffModeOverrideInState(emptyState(), {
-      scopeKey: "review:scope",
-      override: makeOverride({ mode: "base", isDirtyAtSelection: true }),
-    });
-
-    // The checkout goes clean (e.g. agent commits): the override expires at the boundary.
-    state = expireStaleDiffModeOverridesInState(state, {
-      serverId: "server-1",
-      cwd: "/repo",
-      isDirty: false,
-    });
-    // The checkout goes dirty again: nothing to expire, and nothing comes back.
-    state = expireStaleDiffModeOverridesInState(state, {
-      serverId: "server-1",
-      cwd: "/repo",
-      isDirty: true,
-    });
-
-    expect(state.diffModeOverrides["review:scope"]).toBeUndefined();
-    expect(
-      resolveCompareSelection({
-        override: state.diffModeOverrides["review:scope"],
-        hasUncommittedChanges: true,
-      }),
-    ).toEqual({ kind: "uncommitted" });
-  });
-
-  it("keeps capture selections when checkout dirtiness changes", () => {
-    const scopeKey = "review:scope";
-    const state = setDiffModeOverrideInState(emptyState(), {
-      scopeKey,
-      override: {
-        serverId: "server-1",
-        cwd: "/repo",
-        selection: { kind: "turn", agentId: "agent-at-selection" },
-      },
-    });
-
-    const next = expireStaleDiffModeOverridesInState(state, {
-      serverId: "server-1",
-      cwd: "/repo",
-      isDirty: true,
-    });
-
-    expect(next).toBe(state);
-    expect(
-      resolveCompareSelection({
-        override: next.diffModeOverrides[scopeKey],
-        hasUncommittedChanges: true,
-      }),
-    ).toEqual({
-      kind: "turn",
-      agentId: "agent-at-selection",
-    });
-  });
-
-  it("resets every unsupported capture selection for a server", () => {
-    let state = setDiffModeOverrideInState(emptyState(), {
-      scopeKey: "compare-selection:turn",
-      override: {
-        serverId: "server-1",
-        cwd: "/repo",
-        selection: { kind: "turn", agentId: "agent-1" },
-      },
-    });
-    state = setDiffModeOverrideInState(state, {
-      scopeKey: "compare-selection:checkpoint",
-      override: {
-        serverId: "server-1",
-        cwd: "/repo",
-        selection: { kind: "checkpoint" },
-      },
-    });
-    state = setDiffModeOverrideInState(state, {
-      scopeKey: "compare-selection:other-server",
-      override: {
-        serverId: "server-2",
-        cwd: "/repo",
-        selection: { kind: "turn", agentId: "agent-2" },
-      },
-    });
-
-    const next = resetUnsupportedCaptureSelectionsInState(state, {
-      serverId: "server-1",
-      checkpointsAvailable: true,
-      turnDiffsAvailable: false,
-    });
-
-    expect(next.diffModeOverrides["compare-selection:turn"]).toBeUndefined();
-    expect(next.diffModeOverrides["compare-selection:checkpoint"]).toBeDefined();
-    expect(next.diffModeOverrides["compare-selection:other-server"]).toBeDefined();
-  });
-
-  it("resets every checkpoint selection for one checkout", () => {
-    let state = emptyState();
-    for (const scopeKey of ["compare-selection:left", "compare-selection:right"]) {
-      state = setDiffModeOverrideInState(state, {
-        scopeKey,
-        override: {
-          serverId: "server-1",
-          cwd: "/repo",
-          selection: { kind: "checkpoint" },
-        },
-      });
-    }
-    state = setDiffModeOverrideInState(state, {
-      scopeKey: "compare-selection:other-checkout",
-      override: {
-        serverId: "server-1",
-        cwd: "/other",
-        selection: { kind: "checkpoint" },
-      },
-    });
-
-    const next = resetCheckpointSelectionsInState(state, {
-      serverId: "server-1",
-      cwd: "/repo",
-    });
-
-    expect(next.diffModeOverrides["compare-selection:left"]).toBeUndefined();
-    expect(next.diffModeOverrides["compare-selection:right"]).toBeUndefined();
-    expect(next.diffModeOverrides["compare-selection:other-checkout"]).toBeDefined();
-  });
-
-  it("keeps state identity when no override is stale", () => {
-    const state = setDiffModeOverrideInState(emptyState(), {
-      scopeKey: "review:scope",
-      override: makeOverride({ mode: "base", isDirtyAtSelection: true }),
-    });
-
-    expect(
-      expireStaleDiffModeOverridesInState(state, {
-        serverId: "server-1",
-        cwd: "/repo",
-        isDirty: true,
-      }),
-    ).toBe(state);
-    expect(
-      expireStaleDiffModeOverridesInState(emptyState(), {
-        serverId: "server-1",
-        cwd: "/repo",
-        isDirty: false,
-      }),
-    ).toEqual(emptyState());
   });
 });
 

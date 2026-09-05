@@ -1,11 +1,5 @@
 import { z } from "zod";
-import {
-  deriveGitCompareSelection,
-  isGitCompareSelection,
-  type ChangesCompareSelection,
-  type ChangesCompareMode,
-  type GitCompareSelection,
-} from "@/git/compare-mode";
+import type { ChangesCompareMode } from "@/git/compare-mode";
 
 export type ReviewDraftMode = ChangesCompareMode;
 export type ReviewDraftSide = "old" | "new";
@@ -20,30 +14,10 @@ export interface ReviewDraftComment {
   updatedAt: string;
 }
 
-// Git selections expire when checkout dirtiness changes. Capture selections stay pinned
-// until the user changes them or the connected daemon no longer supports that capture mode.
-interface DiffModeOverrideBase {
-  serverId: string;
-  cwd: string;
-}
-
-export type DiffModeOverride =
-  | (DiffModeOverrideBase & {
-      selection: GitCompareSelection;
-      isDirtyAtSelection: boolean;
-    })
-  | (DiffModeOverrideBase & {
-      selection: Exclude<ChangesCompareSelection, GitCompareSelection>;
-      isDirtyAtSelection?: never;
-    });
-
 export interface ReviewDraftStoreState {
   drafts: Record<string, ReviewDraftComment[]>;
-  // In-memory only — not persisted. Keyed by scope key.
-  diffModeOverrides: Record<string, DiffModeOverride>;
 }
 
-// Only drafts are persisted; diffModeOverrides is intentionally excluded.
 export interface SerializedReviewDraftState {
   drafts: Record<string, ReviewDraftComment[]>;
   activeModesByScope?: Record<string, ReviewDraftMode>;
@@ -66,109 +40,6 @@ export const SerializedReviewDraftStateSchema: z.ZodType<SerializedReviewDraftSt
     // COMPAT(reviewDraftModes): v1 persisted this field; v2 discards it during migration.
     activeModesByScope: z.record(z.string(), z.enum(["uncommitted", "base"])).optional(),
   });
-
-export function setDiffModeOverrideInState(
-  state: ReviewDraftStoreState,
-  input: { scopeKey: string; override: DiffModeOverride },
-): ReviewDraftStoreState {
-  return {
-    ...state,
-    diffModeOverrides: {
-      ...state.diffModeOverrides,
-      [input.scopeKey]: input.override,
-    },
-  };
-}
-
-// Drops every override for the checkout whose dirty state no longer matches the value it
-// was selected under. Called whenever a checkout status enters the app (push or fetch),
-// so expiry does not depend on any screen being mounted.
-export function expireStaleDiffModeOverridesInState(
-  state: ReviewDraftStoreState,
-  input: { serverId: string; cwd: string; isDirty: boolean },
-): ReviewDraftStoreState {
-  const staleScopeKeys = Object.entries(state.diffModeOverrides)
-    .filter(
-      ([, override]) =>
-        override.serverId === input.serverId &&
-        override.cwd === input.cwd &&
-        isGitCompareSelection(override.selection) &&
-        override.isDirtyAtSelection !== input.isDirty,
-    )
-    .map(([scopeKey]) => scopeKey);
-  return removeDiffModeOverridesInState(state, staleScopeKeys);
-}
-
-function removeDiffModeOverridesInState(
-  state: ReviewDraftStoreState,
-  scopeKeys: string[],
-): ReviewDraftStoreState {
-  if (scopeKeys.length === 0) {
-    return state;
-  }
-  const next = { ...state.diffModeOverrides };
-  for (const scopeKey of scopeKeys) {
-    delete next[scopeKey];
-  }
-  return { ...state, diffModeOverrides: next };
-}
-
-// Pure read — returns the effective selection without mutating state. The staleness check is
-// kept even though stale overrides are expired at the data boundary: a render can observe
-// a fresh dirty state before the expiry lands, and resolution must be correct under any
-// interleaving.
-export function resolveCompareSelection(input: {
-  override: DiffModeOverride | undefined;
-  hasUncommittedChanges: boolean;
-}): ChangesCompareSelection {
-  const { override, hasUncommittedChanges } = input;
-  if (override) {
-    if (!isGitCompareSelection(override.selection)) {
-      return override.selection;
-    }
-    if (override.isDirtyAtSelection === hasUncommittedChanges) {
-      return override.selection;
-    }
-  }
-  return deriveGitCompareSelection(hasUncommittedChanges);
-}
-
-export function resetUnsupportedCaptureSelectionsInState(
-  state: ReviewDraftStoreState,
-  input: {
-    serverId: string;
-    checkpointsAvailable: boolean;
-    turnDiffsAvailable: boolean;
-  },
-): ReviewDraftStoreState {
-  const staleScopeKeys = Object.entries(state.diffModeOverrides)
-    .filter(([, override]) => {
-      if (override.serverId !== input.serverId) {
-        return false;
-      }
-      return (
-        (override.selection.kind === "checkpoint" && !input.checkpointsAvailable) ||
-        (override.selection.kind === "turn" && !input.turnDiffsAvailable)
-      );
-    })
-    .map(([scopeKey]) => scopeKey);
-  return removeDiffModeOverridesInState(state, staleScopeKeys);
-}
-
-export function resetCheckpointSelectionsInState(
-  state: ReviewDraftStoreState,
-  input: { serverId: string; cwd: string },
-): ReviewDraftStoreState {
-  const staleScopeKeys = Object.entries(state.diffModeOverrides)
-    .filter(
-      ([, override]) =>
-        override.serverId === input.serverId &&
-        override.cwd === input.cwd &&
-        override.selection.kind === "checkpoint",
-    )
-    .map(([scopeKey]) => scopeKey);
-  return removeDiffModeOverridesInState(state, staleScopeKeys);
-}
 
 export function addCommentToState(
   state: ReviewDraftStoreState,
@@ -248,7 +119,6 @@ export function normalizePersistedState(state: unknown): ReviewDraftStoreState {
   const result = SerializedReviewDraftStateSchema.safeParse(state);
   return {
     drafts: result.success ? result.data.drafts : {},
-    diffModeOverrides: {},
   };
 }
 

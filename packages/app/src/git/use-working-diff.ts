@@ -4,21 +4,19 @@ import {
   useWorkspaceAttachmentsStore,
 } from "@/attachments/workspace-attachments-store";
 import {
-  buildCompareSelectionScopeKey,
   buildReviewDraftKey,
   useInlineReviewController,
-  useResolvedCompareSelection,
   useReviewAttachmentSnapshot,
-  useSetDiffModeOverride,
 } from "@/review";
 import {
-  deriveGitCompareSelection,
   buildCheckoutDiffCompare,
+  deriveGitCompareSelection,
   resolveChangesCompareSelection,
   type ChangesCompareSelection,
 } from "@/git/compare-mode";
 import { type CheckoutDiffCompare, useCheckoutDiffQuery } from "@/git/use-diff-query";
 import { useCheckoutStatusQuery, type CheckoutStatusPayload } from "@/git/use-status-query";
+import { useWorkingDiffComparison } from "@/git/working-diff-comparison";
 import { useSessionStore } from "@/stores/session-store";
 
 interface UseWorkingDiffOptions {
@@ -28,7 +26,6 @@ interface UseWorkingDiffOptions {
   ignoreWhitespace: boolean;
   enabled: boolean;
   queryScope?: string;
-  modeScope: string;
   focusedAgentId: string | null;
 }
 
@@ -39,7 +36,6 @@ function readCheckoutGitFacts(
 ) {
   const gitStatus = status && status.isGit ? status : null;
   return {
-    gitStatus,
     isGit: Boolean(gitStatus),
     notGit: status !== null && status !== undefined && !status.isGit && !status.error,
     statusErrorMessage:
@@ -76,26 +72,23 @@ function resolveReviewDraftKey(input: {
   compareSelection: ChangesCompareSelection;
   captureBaseTreeOid: string | undefined;
   checkpointTreeOid: string | undefined;
-  selectionScopeKey: string;
   serverId: string;
   workspaceId: string | null | undefined;
   cwd: string;
   baseRef: string | undefined;
   ignoreWhitespace: boolean;
 }): string {
-  const mode = input.compareSelection.kind;
-  const captureId = resolveReviewCaptureId({
-    selection: input.compareSelection,
-    captureBaseTreeOid: input.captureBaseTreeOid,
-    checkpointTreeOid: input.checkpointTreeOid,
-  });
   return buildReviewDraftKey({
     serverId: input.serverId,
     workspaceId: input.workspaceId,
     cwd: input.cwd,
-    mode,
+    mode: input.compareSelection.kind,
     baseRef: input.baseRef,
-    captureId,
+    captureId: resolveReviewCaptureId({
+      selection: input.compareSelection,
+      captureBaseTreeOid: input.captureBaseTreeOid,
+      checkpointTreeOid: input.checkpointTreeOid,
+    }),
     ignoreWhitespace: input.ignoreWhitespace,
   });
 }
@@ -107,7 +100,6 @@ export function useWorkingDiff({
   ignoreWhitespace,
   enabled,
   queryScope,
-  modeScope,
   focusedAgentId,
 }: UseWorkingDiffOptions) {
   const {
@@ -129,19 +121,11 @@ export function useWorkingDiff({
   const checkpointsEnabled = checkpointsAvailable === true;
   const turnDiffsEnabled = turnDiffsAvailable === true;
 
-  const selectionScopeKey = useMemo(
-    () =>
-      buildCompareSelectionScopeKey({
-        serverId,
-        workspaceId,
-        cwd,
-        surface: modeScope,
-      }),
-    [cwd, modeScope, serverId, workspaceId],
-  );
-  const selectedCompare = useResolvedCompareSelection({
-    scopeKey: selectionScopeKey,
-    hasUncommittedChanges,
+  const { selection: selectedCompare, selectSelection } = useWorkingDiffComparison({
+    serverId,
+    workspaceId,
+    cwd,
+    isDirty: hasUncommittedChanges,
   });
   const derivedGitSelection = useMemo(
     () => deriveGitCompareSelection(hasUncommittedChanges),
@@ -154,49 +138,24 @@ export function useWorkingDiff({
     derivedGitSelection,
   });
   const compareMode = compareSelection.kind;
-  const setDiffModeOverride = useSetDiffModeOverride();
-  const selectGitDiffMode = useCallback(
-    (nextMode: "uncommitted" | "base") => {
-      setDiffModeOverride({
-        scopeKey: selectionScopeKey,
-        override: {
-          serverId,
-          cwd,
-          selection: { kind: nextMode },
-          isDirtyAtSelection: hasUncommittedChanges,
-        },
-      });
-    },
-    [cwd, hasUncommittedChanges, selectionScopeKey, serverId, setDiffModeOverride],
-  );
   const selectUncommitted = useCallback(
-    () => selectGitDiffMode("uncommitted"),
-    [selectGitDiffMode],
+    () => selectSelection({ kind: "uncommitted" }),
+    [selectSelection],
   );
-  const selectBase = useCallback(() => selectGitDiffMode("base"), [selectGitDiffMode]);
+  const selectBase = useCallback(() => selectSelection({ kind: "base" }), [selectSelection]);
   const selectDerivedGit = useCallback(
-    () => selectGitDiffMode(derivedGitSelection.kind),
-    [derivedGitSelection.kind, selectGitDiffMode],
+    () => selectSelection(derivedGitSelection),
+    [derivedGitSelection, selectSelection],
   );
-  const selectCheckpoint = useCallback(() => {
-    setDiffModeOverride({
-      scopeKey: selectionScopeKey,
-      override: { serverId, cwd, selection: { kind: "checkpoint" } },
-    });
-  }, [cwd, selectionScopeKey, serverId, setDiffModeOverride]);
+  const selectCheckpoint = useCallback(
+    () => selectSelection({ kind: "checkpoint" }),
+    [selectSelection],
+  );
   const selectTurn = useCallback(() => {
-    if (!focusedAgentId) {
-      return;
+    if (focusedAgentId) {
+      selectSelection({ kind: "turn", agentId: focusedAgentId });
     }
-    setDiffModeOverride({
-      scopeKey: selectionScopeKey,
-      override: {
-        serverId,
-        cwd,
-        selection: { kind: "turn", agentId: focusedAgentId },
-      },
-    });
-  }, [cwd, focusedAgentId, selectionScopeKey, serverId, setDiffModeOverride]);
+  }, [focusedAgentId, selectSelection]);
 
   const diffCompare = useMemo<CheckoutDiffCompare>(
     () =>
@@ -228,7 +187,6 @@ export function useWorkingDiff({
         compareSelection,
         captureBaseTreeOid,
         checkpointTreeOid: status?.checkpointBaseline?.treeOid,
-        selectionScopeKey,
         serverId,
         workspaceId,
         cwd,
@@ -241,7 +199,6 @@ export function useWorkingDiff({
       compareSelection,
       cwd,
       ignoreWhitespace,
-      selectionScopeKey,
       serverId,
       status?.checkpointBaseline?.treeOid,
       workspaceId,

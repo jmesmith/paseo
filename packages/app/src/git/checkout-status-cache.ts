@@ -8,7 +8,10 @@ import {
   invalidatePrPaneTimelineForCheckout,
 } from "@/git/query-keys";
 import { type CheckoutPrStatusPayload, normalizeCheckoutPrStatusPayload } from "@/git/pr-status";
-import { expireStaleDiffModeOverrides, resetCheckpointSelections } from "@/review/store";
+import {
+  expireWorkingDiffComparisons,
+  resetCheckpointComparisons,
+} from "@/git/working-diff-comparison";
 
 export type CheckoutStatusPayload = CheckoutStatusResponse["payload"];
 export type { CheckoutPrStatusPayload } from "@/git/pr-status";
@@ -25,7 +28,7 @@ function applyCheckoutStatusSelectionReactions(
   serverId: string,
   payload: CheckoutStatusPayload,
 ): void {
-  expireStaleDiffModeOverrides({
+  expireWorkingDiffComparisons({
     serverId,
     cwd: payload.cwd,
     isDirty: payload.isGit && payload.isDirty,
@@ -33,7 +36,7 @@ function applyCheckoutStatusSelectionReactions(
   const hasAuthoritativeBaselineAbsence =
     payload.error === null && payload.checkpointBaseline === undefined;
   if (hasAuthoritativeBaselineAbsence) {
-    resetCheckpointSelections({ serverId, cwd: payload.cwd });
+    resetCheckpointComparisons({ serverId, cwd: payload.cwd });
   }
 }
 

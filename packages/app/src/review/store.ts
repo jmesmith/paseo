@@ -3,25 +3,19 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 import type { ComposerAttachment } from "@/attachments/types";
-import { isGitCompareMode, type ChangesCompareSelection } from "@/git/compare-mode";
+import { isGitCompareMode } from "@/git/compare-mode";
 import type { ParsedDiffFile } from "@/git/use-diff-query";
 import {
   addCommentToState,
   clearReviewInState,
   deleteCommentFromState,
-  type DiffModeOverride,
-  expireStaleDiffModeOverridesInState,
   normalizePersistedState,
-  resetCheckpointSelectionsInState,
-  resetUnsupportedCaptureSelectionsInState,
-  resolveCompareSelection,
   type ReviewDraftComment,
   type ReviewDraftMode,
   type ReviewDraftSide,
   type ReviewDraftStoreState,
   serializeReviewDraftState,
   SerializedReviewDraftStateSchema,
-  setDiffModeOverrideInState,
   updateCommentInState,
 } from "@/review/state";
 import { generateMessageId } from "@/types/stream";
@@ -29,14 +23,9 @@ import { buildNumberedDiffHunks, type NumberedDiffLine } from "@/utils/diff-layo
 import type { AgentAttachment } from "@getpaseo/protocol/messages";
 import { createValidatedPersistStorage } from "@/storage/validated-persist-storage";
 
-export type {
-  DiffModeOverride,
-  ReviewDraftComment,
-  ReviewDraftMode,
-  ReviewDraftSide,
-} from "@/review/state";
+export type { ReviewDraftComment, ReviewDraftMode, ReviewDraftSide } from "@/review/state";
 
-// v2 dropped persisted activeModesByScope (diff mode overrides are in-memory only).
+// v2 dropped the legacy persisted activeModesByScope field.
 const STORE_VERSION = 2;
 const CONTEXT_RADIUS = 3;
 const EMPTY_REVIEW_DRAFT_COMMENTS: ReviewDraftComment[] = [];
@@ -57,13 +46,6 @@ export interface BuildReviewDraftKeyInput {
 
 type BuildReviewDraftScopeKeyInput = Omit<BuildReviewDraftKeyInput, "mode">;
 
-export interface BuildCompareSelectionScopeKeyInput {
-  serverId: string;
-  workspaceId?: string | null;
-  cwd: string;
-  surface: string;
-}
-
 export interface BuildReviewAttachmentSnapshotInput {
   reviewDraftKey: string;
   cwd: string;
@@ -77,7 +59,6 @@ export type ReviewDraftCommentInput = Omit<ReviewDraftComment, "id" | "createdAt
   Partial<Pick<ReviewDraftComment, "id" | "createdAt" | "updatedAt">>;
 
 interface ReviewDraftStoreActions {
-  setDiffModeOverride: (input: { scopeKey: string; override: DiffModeOverride }) => void;
   addComment: (input: { key: string; comment: ReviewDraftCommentInput }) => ReviewDraftComment;
   updateComment: (input: {
     key: string;
@@ -133,19 +114,6 @@ export function buildReviewDraftKey(input: BuildReviewDraftKeyInput): string {
   return parts.join(":");
 }
 
-export function buildCompareSelectionScopeKey(input: BuildCompareSelectionScopeKeyInput): string {
-  const workspaceId = input.workspaceId?.trim();
-  const workspacePart = workspaceId
-    ? `workspace=${encodeKeyPart(workspaceId)}`
-    : `cwd=${encodeKeyPart(normalizeCwd(input.cwd))}`;
-  return [
-    "compare-selection",
-    `server=${encodeKeyPart(input.serverId)}`,
-    workspacePart,
-    `surface=${encodeKeyPart(input.surface)}`,
-  ].join(":");
-}
-
 function createDraftComment(input: ReviewDraftCommentInput): ReviewDraftComment {
   const now = new Date().toISOString();
   return {
@@ -163,10 +131,6 @@ export const useReviewDraftStore = create<ReviewDraftStore>()(
   persist(
     (set) => ({
       drafts: {},
-      diffModeOverrides: {},
-      setDiffModeOverride: (input) => {
-        set((state) => setDiffModeOverrideInState(state, input));
-      },
       addComment: ({ key, comment }) => {
         const nextComment = createDraftComment(comment);
         set((state) => addCommentToState(state, { key, comment: nextComment }));
@@ -308,40 +272,6 @@ export function useReviewDraftComments(key: string): ReviewDraftComment[] {
   return useReviewDraftStore((state) => state.drafts[key] ?? EMPTY_REVIEW_DRAFT_COMMENTS);
 }
 
-export function useSetDiffModeOverride(): ReviewDraftStoreActions["setDiffModeOverride"] {
-  return useReviewDraftStore((state) => state.setDiffModeOverride);
-}
-
-// Non-React entry point: called from the checkout-status data boundary, where dirty-state
-// changes enter the app regardless of which screens are mounted.
-export function expireStaleDiffModeOverrides(input: {
-  serverId: string;
-  cwd: string;
-  isDirty: boolean;
-}): void {
-  useReviewDraftStore.setState((state) => expireStaleDiffModeOverridesInState(state, input));
-}
-
-export function resetCheckpointSelections(input: { serverId: string; cwd: string }): void {
-  const state = useReviewDraftStore.getState();
-  const next = resetCheckpointSelectionsInState(state, input);
-  if (next !== state) {
-    useReviewDraftStore.setState(next);
-  }
-}
-
-export function resetUnsupportedCaptureSelections(input: {
-  serverId: string;
-  checkpointsAvailable: boolean;
-  turnDiffsAvailable: boolean;
-}): void {
-  const state = useReviewDraftStore.getState();
-  const next = resetUnsupportedCaptureSelectionsInState(state, input);
-  if (next !== state) {
-    useReviewDraftStore.setState(next);
-  }
-}
-
 export function useClearReviewDraft(): ReviewDraftStoreActions["clearReview"] {
   return useReviewDraftStore((state) => state.clearReview);
 }
@@ -358,7 +288,7 @@ export function getReviewDraftComments(key: string): ReviewDraftComment[] | unde
 }
 
 export function resetReviewDraftStore(): void {
-  useReviewDraftStore.setState({ drafts: {}, diffModeOverrides: {} });
+  useReviewDraftStore.setState({ drafts: {} });
 }
 
 export function useReviewDraftCommentsForAttachment(input: {
@@ -374,24 +304,6 @@ export function useReviewDraftCommentsForAttachment(input: {
 
 export function useReviewCommentCount(key: string): number {
   return useReviewDraftStore((state) => state.drafts[key]?.length ?? 0);
-}
-
-export function useResolvedCompareSelection(input: {
-  scopeKey: string;
-  hasUncommittedChanges: boolean;
-}): ChangesCompareSelection {
-  const override = useReviewDraftStore((state) => selectDiffModeOverride(state, input.scopeKey));
-  return useMemo(
-    () => resolveCompareSelection({ override, hasUncommittedChanges: input.hasUncommittedChanges }),
-    [input.hasUncommittedChanges, override],
-  );
-}
-
-export function selectDiffModeOverride(
-  state: Pick<ReviewDraftStoreState, "diffModeOverrides">,
-  scopeKey: string,
-): DiffModeOverride | undefined {
-  return state.diffModeOverrides[scopeKey];
 }
 
 export function useReviewAttachmentSnapshot(input: {

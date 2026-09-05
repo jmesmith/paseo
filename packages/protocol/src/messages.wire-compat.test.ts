@@ -118,6 +118,28 @@ describe("wire schema compatibility", () => {
     ]);
   });
 
+  test("timeline replacement invalidation is opt-in and carries no timeline rows", () => {
+    expect(
+      WSHelloMessageSchema.parse({
+        type: "hello",
+        clientId: "capable-client",
+        clientType: "mobile",
+        protocolVersion: 1,
+        capabilities: { timeline_replacement_invalidation: true },
+      }).capabilities,
+    ).toEqual({ timeline_replacement_invalidation: true });
+
+    expect(
+      SessionOutboundMessageSchema.parse({
+        type: "agent.timeline.replacement",
+        payload: { agentId: "agent-1", epoch: "epoch-2" },
+      }),
+    ).toEqual({
+      type: "agent.timeline.replacement",
+      payload: { agentId: "agent-1", epoch: "epoch-2" },
+    });
+  });
+
   test("server info strips unknown legacy features while accepting former turn identity", () => {
     const parsed = ServerInfoStatusPayloadSchema.parse({
       status: "server_info",
@@ -508,6 +530,20 @@ describe("wire schema compatibility", () => {
       checkoutCheckpoints: true,
       turnDiffs: true,
       turnDiffHistory: true,
+    });
+  });
+
+  test("notification timeline items parse their level and message", () => {
+    expect(
+      AgentTimelineItemPayloadSchema.parse({
+        type: "notification",
+        level: "warning",
+        message: "Command blocked by user",
+      }),
+    ).toEqual({
+      type: "notification",
+      level: "warning",
+      message: "Command blocked by user",
     });
   });
 });
